@@ -32,7 +32,7 @@ from fealpy.solver import spsolve as fealpy_spsolve
 class Config:
     # Domain [0, L] x [0, L]
     L: float = 2.0
-    N: int = 100
+    N: int = 128
 
     # Darcy parameters
     mu: float = 1.0
@@ -43,14 +43,14 @@ class Config:
     # In the concentration equation, the VEM solver uses
     #     c_t + u · grad(c) - div(D(u) grad(c)) = f
     # after characteristic tracing.
-    D: float = 5e-3
+    D: float = 1e-2
     dt: float = 5e-3
     T_end: float = 1.0
 
     # Neural characteristic representation parameters
-    epochs_init: int = 15000
-    epochs_adv: int = 3000
-    epochs_sync: int = 300
+    epochs_init: int = 30000
+    epochs_adv: int = 10000
+    epochs_sync: int = 600
     lr_ncm: float = 5e-4
 
     # VEM parameters
