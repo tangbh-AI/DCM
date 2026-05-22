@@ -44,14 +44,12 @@ class Config:
     #     c_t + u · grad(c) - div(D(u) grad(c)) = f
     # after characteristic tracing.
     D: float = 1e-2
-    dt: float = 5e-3
+    dt: float = 1e-2
     T_end: float = 1.0
-
-    # Neural characteristic representation parameters
-    epochs_init: int = 30000
-    epochs_adv: int = 10000
-    epochs_sync: int = 600
-    lr_ncm: float = 5e-4
+    epochs_init: int = 80000
+    epochs_adv: int = 35000
+    epochs_sync: int = 1000
+    lr_ncm: float = 3e-4
 
     # VEM parameters
     vem_order: int = 1
@@ -125,41 +123,32 @@ p_amp = L / (math.pi * max(ax, ay))
 def exact_p_np(x, y):
     return p_amp * np.sin(np.pi * x / L) * np.sin(np.pi * y / L)
 
-
 def exact_u_np(x, y):
     return -(ax) * p_amp * (np.pi / L) * np.cos(np.pi * x / L) * np.sin(np.pi * y / L)
-
 
 def exact_v_np(x, y):
     return -(ay) * p_amp * (np.pi / L) * np.sin(np.pi * x / L) * np.cos(np.pi * y / L)
 
-
 def exact_c_np(t, x, y):
     return np.exp(-t) * np.cos(np.pi * x / L) * np.cos(np.pi * y / L) + 2.0
-
 
 def exact_p_torch(x, y):
     return p_amp * torch.sin(torch.pi * x / L) * torch.sin(torch.pi * y / L)
 
-
 def exact_u_torch(x, y):
     return -(ax) * p_amp * (torch.pi / L) * torch.cos(torch.pi * x / L) * torch.sin(torch.pi * y / L)
 
-
 def exact_v_torch(x, y):
     return -(ay) * p_amp * (torch.pi / L) * torch.sin(torch.pi * x / L) * torch.cos(torch.pi * y / L)
-
 
 def exact_c_torch(t, x, y):
     if not torch.is_tensor(t):
         t = torch.tensor(t, dtype=torch.float32, device=x.device)
     return torch.exp(-t) * torch.cos(torch.pi * x / L) * torch.cos(torch.pi * y / L) + 2.0
 
-
 def source_g_np(x, y):
     """Darcy pressure source: -div((K / mu) grad p) = g."""
     return p_amp * (np.pi / L) ** 2 * (ax + ay) * np.sin(np.pi * x / L) * np.sin(np.pi * y / L)
-
 
 def source_S_np(t, x, y):
     """
