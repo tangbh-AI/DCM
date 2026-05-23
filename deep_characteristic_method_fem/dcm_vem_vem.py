@@ -46,10 +46,10 @@ class Config:
     D: float = 1e-2
     dt: float = 1e-2
     T_end: float = 1.0
-    epochs_init: int = 80000
-    epochs_adv: int = 35000
+    epochs_init: int = 120000
+    epochs_adv: int = 80000
     epochs_sync: int = 1000
-    lr_ncm: float = 3e-4
+    lr_ncm: float = 1.5e-4
 
     # VEM parameters
     vem_order: int = 1
@@ -461,9 +461,30 @@ class VEMCharacteristicDiffusionSolver:
         self.A_base = self.M + dt * self.K
 
     def departure_points(self):
-        dep = self.points.copy()
-        dep[:, 0] -= self.dt * self.u_dof
-        dep[:, 1] -= self.dt * self.v_dof
+        """
+        Compute characteristic departure points with a fourth-order Runge-Kutta
+        method for the backward characteristic ODE
+
+            dX / dτ = -u(X),    X(0) = x^{n+1},    τ in [0, dt].
+
+        The velocity field is sampled from the Darcy grid by bilinear
+        interpolation at each RK stage.
+        """
+        x0 = self.points.copy()
+        dt = self.dt
+
+        def velocity_at(points):
+            pts = np.asarray(points, dtype=np.float64)
+            u = sample_grid_bilinear(self.u_grid, pts, self.L)
+            v = sample_grid_bilinear(self.v_grid, pts, self.L)
+            return np.stack([u, v], axis=1)
+
+        k1 = velocity_at(x0)
+        k2 = velocity_at(x0 - 0.5 * dt * k1)
+        k3 = velocity_at(x0 - 0.5 * dt * k2)
+        k4 = velocity_at(x0 - dt * k3)
+
+        dep = x0 - (dt / 6.0) * (k1 + 2.0 * k2 + 2.0 * k3 + k4)
         dep[:, 0] = np.clip(dep[:, 0], 0.0, self.L)
         dep[:, 1] = np.clip(dep[:, 1], 0.0, self.L)
         return dep
