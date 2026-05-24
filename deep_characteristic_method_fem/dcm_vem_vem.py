@@ -41,9 +41,6 @@ class Config:
     kappa_y: float = 10000.0
 
     # Advection-diffusion parameters
-    # In the concentration equation, the VEM solver uses
-    #     c_t + u · grad(c) - div(D(u) grad(c)) = f
-    # after characteristic tracing.
     D: float = 1e-2
     dt: float = 1e-2
     T_end: float = 1.0
@@ -56,6 +53,11 @@ class Config:
     vem_order: int = 1
     vem_quad_order: int = 4
     mass_stab_scale: float = 1.0
+
+    # Generalization test set
+    # Use 100 x 100 grid coordinates as an independent test set.
+    test_grid_n: int = 100
+    plot_test_generalization: bool = True
 
     # Output
     vis_every: int = 50
@@ -88,8 +90,13 @@ CFG.vem_order = _env_override("VEM_DCM_VEM_ORDER", int, CFG.vem_order)
 CFG.vem_quad_order = _env_override("VEM_DCM_VEM_Q", int, CFG.vem_quad_order)
 CFG.mass_stab_scale = _env_override("VEM_DCM_MASS_STAB", float, CFG.mass_stab_scale)
 CFG.vis_every = _env_override("VEM_DCM_VIS_EVERY", int, CFG.vis_every)
+CFG.test_grid_n = _env_override("VEM_DCM_TEST_GRID_N", int, CFG.test_grid_n)
+
 CFG.make_interactive_plots = bool(
     int(os.getenv("VEM_DCM_INTERACTIVE", "1" if CFG.make_interactive_plots else "0"))
+)
+CFG.plot_test_generalization = bool(
+    int(os.getenv("VEM_DCM_PLOT_TEST", "1" if CFG.plot_test_generalization else "0"))
 )
 
 
@@ -106,6 +113,7 @@ def set_seed(seed: int):
 set_seed(CFG.seed)
 device = torch.device(CFG.device)
 print(f"Using device: {device}")
+
 
 # ============================================================
 # 3. Manufactured solution
@@ -124,32 +132,41 @@ p_amp = L / (math.pi * max(ax, ay))
 def exact_p_np(x, y):
     return p_amp * np.sin(np.pi * x / L) * np.sin(np.pi * y / L)
 
+
 def exact_u_np(x, y):
     return -(ax) * p_amp * (np.pi / L) * np.cos(np.pi * x / L) * np.sin(np.pi * y / L)
+
 
 def exact_v_np(x, y):
     return -(ay) * p_amp * (np.pi / L) * np.sin(np.pi * x / L) * np.cos(np.pi * y / L)
 
+
 def exact_c_np(t, x, y):
     return np.exp(-t) * np.cos(np.pi * x / L) * np.cos(np.pi * y / L) + 2.0
+
 
 def exact_p_torch(x, y):
     return p_amp * torch.sin(torch.pi * x / L) * torch.sin(torch.pi * y / L)
 
+
 def exact_u_torch(x, y):
     return -(ax) * p_amp * (torch.pi / L) * torch.cos(torch.pi * x / L) * torch.sin(torch.pi * y / L)
 
+
 def exact_v_torch(x, y):
     return -(ay) * p_amp * (torch.pi / L) * torch.sin(torch.pi * x / L) * torch.cos(torch.pi * y / L)
+
 
 def exact_c_torch(t, x, y):
     if not torch.is_tensor(t):
         t = torch.tensor(t, dtype=torch.float32, device=x.device)
     return torch.exp(-t) * torch.cos(torch.pi * x / L) * torch.cos(torch.pi * y / L) + 2.0
 
+
 def source_g_np(x, y):
     """Darcy pressure source: -div((K / mu) grad p) = g."""
     return p_amp * (np.pi / L) ** 2 * (ax + ay) * np.sin(np.pi * x / L) * np.sin(np.pi * y / L)
+
 
 def source_S_np(t, x, y):
     """
@@ -298,7 +315,162 @@ def sample_grid_bilinear(field, points, L: float):
 
 
 # ============================================================
-# 5. VEM matrix assembly for the characteristic diffusion step
+# 5. 100 x 100 test-set helpers for generalization verification
+# ============================================================
+def make_coordinate_test_grid(test_grid_n: int, L: float):
+    """
+    Build a test set using test_grid_n x test_grid_n coordinate points.
+
+    These points are not used as training targets for the neural concentration
+    model. They are only used to evaluate generalization.
+    """
+    x_test = np.linspace(0.0, L, test_grid_n)
+    y_test = np.linspace(0.0, L, test_grid_n)
+    X_test, Y_test = np.meshgrid(x_test, y_test, indexing="ij")
+    pts_test_np = np.stack([X_test.ravel(), Y_test.ravel()], axis=1)
+    return X_test, Y_test, x_test, y_test, pts_test_np
+
+
+def scalar_error_metrics(pred: np.ndarray, exact: np.ndarray):
+    """Return MSE, relative L2, MAE and max absolute error."""
+    pred = np.asarray(pred, dtype=np.float64)
+    exact = np.asarray(exact, dtype=np.float64)
+    err = pred - exact
+    denom = np.linalg.norm(exact.reshape(-1)) + 1e-30
+    return {
+        "mse": float(np.mean(err ** 2)),
+        "rel_l2": float(np.linalg.norm(err.reshape(-1)) / denom),
+        "mae": float(np.mean(np.abs(err))),
+        "max_abs": float(np.max(np.abs(err))),
+    }
+
+
+def print_scalar_metrics(prefix: str, metrics: dict):
+    print(
+        f"{prefix} "
+        f"MSE={metrics['mse']:.6e}, "
+        f"RelL2={metrics['rel_l2']:.6e}, "
+        f"MAE={metrics['mae']:.6e}, "
+        f"MaxAbs={metrics['max_abs']:.6e}"
+    )
+
+
+def evaluate_neural_concentration_on_test_grid(
+    net: nn.Module,
+    pts_test: torch.Tensor,
+    X_test: np.ndarray,
+    Y_test: np.ndarray,
+    t: float,
+):
+    """
+    Evaluate neural concentration c_theta(x, y) on the 100 x 100 test grid.
+    """
+    was_training = net.training
+    net.eval()
+
+    with torch.no_grad():
+        c_pred = net(pts_test).detach().cpu().numpy().reshape(X_test.shape)
+
+    c_exact = exact_c_np(t, X_test, Y_test)
+    metrics = scalar_error_metrics(c_pred, c_exact)
+
+    if was_training:
+        net.train()
+
+    return metrics, c_pred, c_exact
+
+
+def evaluate_vem_fields_on_test_grid(
+    p_grid: np.ndarray,
+    u_grid: np.ndarray,
+    v_grid: np.ndarray,
+    pts_test_np: np.ndarray,
+    X_test: np.ndarray,
+    Y_test: np.ndarray,
+    L: float,
+):
+    """
+    Evaluate VEM pressure and velocity on the same 100 x 100 test coordinates
+    using bilinear sampling. This is for reference; the main neural
+    generalization metric is concentration c_theta on the test grid.
+    """
+    p_test = sample_grid_bilinear(p_grid, pts_test_np, L).reshape(X_test.shape)
+    u_test = sample_grid_bilinear(u_grid, pts_test_np, L).reshape(X_test.shape)
+    v_test = sample_grid_bilinear(v_grid, pts_test_np, L).reshape(X_test.shape)
+
+    p_exact = exact_p_np(X_test, Y_test)
+    u_exact = exact_u_np(X_test, Y_test)
+    v_exact = exact_v_np(X_test, Y_test)
+
+    p_metrics = scalar_error_metrics(p_test, p_exact)
+
+    vel_num = np.sqrt(
+        np.linalg.norm(u_test - u_exact) ** 2
+        + np.linalg.norm(v_test - v_exact) ** 2
+    )
+    vel_den = np.sqrt(
+        np.linalg.norm(u_exact) ** 2
+        + np.linalg.norm(v_exact) ** 2
+    ) + 1e-30
+
+    velocity_rel_l2 = float(vel_num / vel_den)
+
+    return {
+        "p_metrics": p_metrics,
+        "velocity_rel_l2": velocity_rel_l2,
+        "p_test": p_test,
+        "u_test": u_test,
+        "v_test": v_test,
+    }
+
+
+def plot_test_generalization_result(
+    X_test: np.ndarray,
+    Y_test: np.ndarray,
+    x_test: np.ndarray,
+    c_pred_test: np.ndarray,
+    c_exact_test: np.ndarray,
+    t: float,
+    cfg: Config,
+):
+    """Plot predicted concentration, exact concentration and absolute error on test grid."""
+    err = np.abs(c_pred_test - c_exact_test)
+    mid_j = X_test.shape[1] // 2
+
+    fig, axes = plt.subplots(1, 4, figsize=(22, 4.5))
+
+    im0 = axes[0].pcolormesh(X_test, Y_test, c_pred_test, shading="auto", cmap="viridis")
+    axes[0].set_title(f"Neural c_theta on {cfg.test_grid_n}x{cfg.test_grid_n} test grid")
+    fig.colorbar(im0, ax=axes[0])
+
+    im1 = axes[1].pcolormesh(X_test, Y_test, c_exact_test, shading="auto", cmap="viridis")
+    axes[1].set_title(f"Exact c on test grid, t={t:.3f}")
+    fig.colorbar(im1, ax=axes[1])
+
+    im2 = axes[2].pcolormesh(X_test, Y_test, err, shading="auto", cmap="magma")
+    axes[2].set_title("Absolute test error |c_theta - c|")
+    fig.colorbar(im2, ax=axes[2])
+
+    axes[3].plot(x_test, c_pred_test[:, mid_j], label="Neural prediction")
+    axes[3].plot(x_test, c_exact_test[:, mid_j], "--", label="Exact")
+    axes[3].set_title("Test-grid centerline y = L/2")
+    axes[3].legend()
+    axes[3].grid(True, alpha=0.3)
+
+    for axx in axes:
+        axx.set_xlabel("x")
+        axx.set_ylabel("y")
+
+    plt.tight_layout()
+
+    if cfg.make_interactive_plots:
+        plt.show()
+    else:
+        plt.close(fig)
+
+
+# ============================================================
+# 6. VEM matrix assembly for the characteristic diffusion step
 # ============================================================
 def assemble_vem_mass_matrix(space, mass_stab_scale: float = 1.0) -> csr_matrix:
     """
@@ -462,9 +634,30 @@ class VEMCharacteristicDiffusionSolver:
         self.A_base = self.M + dt * self.K
 
     def departure_points(self):
-        dep = self.points.copy()
-        dep[:, 0] -= self.dt * self.u_dof
-        dep[:, 1] -= self.dt * self.v_dof
+        """
+        Compute characteristic departure points with a fourth-order Runge-Kutta
+        method for the backward characteristic ODE
+
+            dX / dτ = -u(X),    X(0) = x^{n+1},    τ in [0, dt].
+
+        The velocity field is sampled from the Darcy grid by bilinear
+        interpolation at each RK stage.
+        """
+        x0 = self.points.copy()
+        dt = self.dt
+
+        def velocity_at(points):
+            pts = np.asarray(points, dtype=np.float64)
+            u = sample_grid_bilinear(self.u_grid, pts, self.L)
+            v = sample_grid_bilinear(self.v_grid, pts, self.L)
+            return np.stack([u, v], axis=1)
+
+        k1 = velocity_at(x0)
+        k2 = velocity_at(x0 - 0.5 * dt * k1)
+        k3 = velocity_at(x0 - 0.5 * dt * k2)
+        k4 = velocity_at(x0 - dt * k3)
+
+        dep = x0 - (dt / 6.0) * (k1 + 2.0 * k2 + 2.0 * k3 + k4)
         dep[:, 0] = np.clip(dep[:, 0], 0.0, self.L)
         dep[:, 1] = np.clip(dep[:, 1], 0.0, self.L)
         return dep
@@ -484,7 +677,7 @@ class VEMCharacteristicDiffusionSolver:
 
 
 # ============================================================
-# 6. Darcy solver by transformed-domain VEM
+# 7. Darcy solver by transformed-domain VEM
 # ============================================================
 def solve_darcy_by_transformed_vem(cfg: Config):
     print("\n[Stage 1] Solving Darcy pressure by FEALPy conforming VEM...")
@@ -590,7 +783,7 @@ def solve_darcy_by_transformed_vem(cfg: Config):
 
 
 # ============================================================
-# 7. Neural characteristic model
+# 8. Neural characteristic model
 # ============================================================
 class NCMNet(nn.Module):
     """Fully connected neural field for concentration c(x, y)."""
@@ -630,7 +823,7 @@ def train_to_values(
 
 
 # ============================================================
-# 8. Visualization
+# 9. Visualization
 # ============================================================
 def save_snapshot(
     step,
@@ -697,7 +890,7 @@ def save_snapshot(
 
 
 # ============================================================
-# 9. Main program
+# 10. Main program
 # ============================================================
 def main(cfg: Config):
     darcy = solve_darcy_by_transformed_vem(cfg)
@@ -741,12 +934,30 @@ def main(cfg: Config):
     pts_grid = torch.tensor(pts_grid_np, dtype=torch.float32, device=device)
     pts_dof = torch.tensor(c_dof_pts, dtype=torch.float32, device=device)
 
+    # New: build 100 x 100 test-grid coordinates for generalization verification.
+    X_test, Y_test, x_test, y_test, pts_test_np = make_coordinate_test_grid(
+        test_grid_n=cfg.test_grid_n,
+        L=cfg.L,
+    )
+    pts_test = torch.tensor(pts_test_np, dtype=torch.float32, device=device)
+
+    print(
+        f"Generalization test set: {cfg.test_grid_n} x {cfg.test_grid_n} "
+        f"= {cfg.test_grid_n ** 2} coordinate points."
+    )
+    if cfg.test_grid_n == cfg.N:
+        print(
+            "Warning: test_grid_n equals training/VEM grid N. "
+            "For a stricter generalization test, use a test_grid_n different from N."
+        )
+
     net_c = NCMNet().to(device)
     optimizer_c = optim.Adam(net_c.parameters(), lr=cfg.lr_ncm)
 
     print("\n[Stage 4] Pretraining neural concentration field at t = 0...")
     C0_dof_np = exact_c_np(0.0, c_dof_pts[:, 0], c_dof_pts[:, 1]).reshape(-1, 1)
     C0_dof_torch = torch.tensor(C0_dof_np, dtype=torch.float32, device=device)
+
     train_to_values(
         net=net_c,
         optimizer=optimizer_c,
@@ -756,8 +967,19 @@ def main(cfg: Config):
         desc="NCM init",
     )
 
+    # New: test generalization after initial pretraining.
+    init_test_metrics, c0_test_pred, c0_test_exact = evaluate_neural_concentration_on_test_grid(
+        net=net_c,
+        pts_test=pts_test,
+        X_test=X_test,
+        Y_test=Y_test,
+        t=0.0,
+    )
+    print_scalar_metrics("[Generalization test after init, t=0]", init_test_metrics)
+
     with torch.no_grad():
         c0_grid = net_c(pts_grid).detach().cpu().numpy().reshape(cfg.N, cfg.N)
+
     save_snapshot(0, 0.0, p_grid, u_grid, v_grid, c0_grid, X, Y, x)
 
     print("\n[Stage 5] Time stepping: DCM characteristic tracing + VEM diffusion solve...")
@@ -806,11 +1028,13 @@ def main(cfg: Config):
             source_fun=source_current,
             dirichlet_fun=dirichlet_current,
         )
+
         C_prev_dof = C_new_dof.reshape(-1)
         C_prev_grid = grid_values_from_points(c_dof_pts, C_prev_dof, cfg.N, cfg.L)
 
         # C. Synchronize the VEM solution back to the neural field.
         C_new_torch = torch.tensor(C_prev_dof.reshape(-1, 1), dtype=torch.float32, device=device)
+
         loss_sync_value = train_to_values(
             net=net_c,
             optimizer=optimizer_c,
@@ -823,11 +1047,22 @@ def main(cfg: Config):
         if step == 1 or step % max(1, num_steps // 50) == 0 or step == num_steps:
             c_exact_now = exact_c_np(current_time, X, Y)
             c_rel_err_now = np.linalg.norm(C_prev_grid - c_exact_now) / np.linalg.norm(c_exact_now)
+
+            # New: evaluate neural generalization on the 100 x 100 test set.
+            test_metrics_now, _, _ = evaluate_neural_concentration_on_test_grid(
+                net=net_c,
+                pts_test=pts_test,
+                X_test=X_test,
+                Y_test=Y_test,
+                t=current_time,
+            )
+
             main_bar.set_postfix(
                 t=f"{current_time:.3f}",
                 adv=f"{loss_adv_value:.2e}",
                 sync=f"{loss_sync_value:.2e}",
                 cL2=f"{c_rel_err_now:.2e}",
+                testL2=f"{test_metrics_now['rel_l2']:.2e}",
             )
 
         if step % cfg.vis_every == 0 or step == num_steps:
@@ -840,28 +1075,59 @@ def main(cfg: Config):
                 C_prev_grid,
                 X,
                 Y,
-                x
+                x,
             )
+
     print("\n[Stage 6] Final error report...")
     P_exact_np = exact_p_np(X, Y)
     C_exact_np = exact_c_np(cfg.T_end, X, Y)
 
     pressure_rel_l2 = np.linalg.norm(p_grid - P_exact_np) / np.linalg.norm(P_exact_np)
+
     velocity_rel_l2 = np.sqrt(
         np.linalg.norm(u_grid - u_exact_grid) ** 2
         + np.linalg.norm(v_grid - v_exact_grid) ** 2
     ) / np.sqrt(
-        np.linalg.norm(u_exact_grid) ** 2 + np.linalg.norm(v_exact_grid) ** 2
+        np.linalg.norm(u_exact_grid) ** 2
+        + np.linalg.norm(v_exact_grid) ** 2
     )
+
     concentration_rel_l2 = np.linalg.norm(C_prev_grid - C_exact_np) / np.linalg.norm(C_exact_np)
 
-    print("=" * 70)
+    # New: final neural generalization test on 100 x 100 grid coordinates.
+    final_test_metrics, C_test_pred, C_test_exact = evaluate_neural_concentration_on_test_grid(
+        net=net_c,
+        pts_test=pts_test,
+        X_test=X_test,
+        Y_test=Y_test,
+        t=cfg.T_end,
+    )
+
+    # Optional reference: VEM p/u/v sampled on the same 100 x 100 test grid.
+    vem_test = evaluate_vem_fields_on_test_grid(
+        p_grid=p_grid,
+        u_grid=u_grid,
+        v_grid=v_grid,
+        pts_test_np=pts_test_np,
+        X_test=X_test,
+        Y_test=Y_test,
+        L=cfg.L,
+    )
+
+    print("=" * 80)
+    print("Errors on original VEM / training grid:")
     print(f"Final relative L2 error of pressure      p : {pressure_rel_l2:.6e}")
     print(f"Final relative L2 error of velocity   (u,v): {velocity_rel_l2:.6e}")
     print(f"Final relative L2 error of concentration c : {concentration_rel_l2:.6e}")
-    print("=" * 70)
+    print("-" * 80)
+    print(f"Errors on {cfg.test_grid_n} x {cfg.test_grid_n} coordinate test set:")
+    print_scalar_metrics("Neural concentration c_theta test error:", final_test_metrics)
+    print_scalar_metrics("Sampled VEM pressure p_h test error:    ", vem_test["p_metrics"])
+    print(f"Sampled VEM velocity (u_h,v_h) test RelL2: {vem_test['velocity_rel_l2']:.6e}")
+    print("=" * 80)
 
     fig, axes = plt.subplots(1, 4, figsize=(22, 4.5))
+
     im0 = axes[0].pcolormesh(X, Y, p_grid, shading="auto", cmap="coolwarm")
     axes[0].set_title("VEM Pressure p_h")
     fig.colorbar(im0, ax=axes[0])
@@ -875,17 +1141,32 @@ def main(cfg: Config):
     fig.colorbar(im2, ax=axes[2])
 
     im3 = axes[3].pcolormesh(X, Y, np.abs(C_prev_grid - C_exact_np), shading="auto", cmap="magma")
-    axes[3].set_title("Absolute error of concentration")
+    axes[3].set_title("Absolute error of concentration on VEM grid")
     fig.colorbar(im3, ax=axes[3])
 
     for axx in axes:
         axx.set_xlabel("x")
         axx.set_ylabel("y")
+
     plt.tight_layout()
+
     if cfg.make_interactive_plots:
         plt.show()
     else:
         plt.close(fig)
+
+    # New: plot generalization result on the 100 x 100 test grid.
+    if cfg.plot_test_generalization:
+        plot_test_generalization_result(
+            X_test=X_test,
+            Y_test=Y_test,
+            x_test=x_test,
+            c_pred_test=C_test_pred,
+            c_exact_test=C_test_exact,
+            t=cfg.T_end,
+            cfg=cfg,
+        )
+
 
 if __name__ == "__main__":
     main(CFG)
