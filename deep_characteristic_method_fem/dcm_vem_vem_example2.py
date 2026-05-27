@@ -30,14 +30,14 @@ class Config:
     L: float = 1.0
 
     # h = 1 / 64, so the number of grid nodes is 65.
-    N: int = 65
+    N: int = 128
 
     # Miscible displacement model parameters
     T_end: float = 2.0
-    dt: float = 1e-3
+    dt: float = 1e-2
     phi: float = 0.2
     kappa: float = 1.0
-    d_m: float = 1e-3
+    d_m: float = 1e-2
     mu0: float = 0.9
     mu1: float = 1.3
 
@@ -54,10 +54,10 @@ class Config:
     # The default epochs are kept modest because this example has 2000 time steps.
     # Increase them with environment variables if a more accurate neural synchronization
     # is desired.
-    epochs_init: int = 20000
-    epochs_adv: int = 6000
-    epochs_sync: int = 100
-    lr_ncm: float = 1e-3
+    epochs_init: int = 80000
+    epochs_adv: int = 70000
+    epochs_sync: int = 1000
+    lr_ncm: float = 2e-4
 
     # VEM parameters
     vem_order: int = 1
@@ -65,7 +65,7 @@ class Config:
     mass_stab_scale: float = 1.0
 
     # Output
-    vis_every: int = 200
+    vis_every: int = 40
     make_interactive_plots: bool = True
 
     # Hardware
@@ -612,6 +612,10 @@ def eval_net_numpy(net: nn.Module, points: np.ndarray) -> np.ndarray:
 # ============================================================
 # 7. Visualization
 # ============================================================
+if CFG.make_interactive_plots:
+    plt.ion()
+
+
 def save_snapshot(
     step,
     current_time,
@@ -658,7 +662,15 @@ def save_snapshot(
     axes[1, 0].set_title("Velocity magnitude |u_h|")
     fig.colorbar(im1, ax=axes[1, 0])
 
-    im2 = axes[1, 1].pcolormesh(X, Y, c_grid, shading="auto", cmap="viridis", vmin=0.0, vmax=1.0)
+    im2 = axes[1, 1].pcolormesh(
+        X,
+        Y,
+        c_grid,
+        shading="auto",
+        cmap="viridis",
+        vmin=0.0,
+        vmax=1.0,
+    )
     axes[1, 1].plot(CFG.inj_x, CFG.inj_y, "ko", markersize=5)
     axes[1, 1].plot(CFG.prod_x, CFG.prod_y, "ks", markersize=5)
     axes[1, 1].set_title(f"Concentration c_h, t={current_time:.3f}")
@@ -675,6 +687,14 @@ def save_snapshot(
         axx.set_ylabel("y")
 
     plt.tight_layout()
+
+    # 实时可视化：每次调用 save_snapshot 时立即显示当前时间层结果
+    if CFG.make_interactive_plots:
+        fig.canvas.draw_idle()
+        plt.show(block=False)
+        plt.pause(0.05)
+    else:
+        plt.close(fig)
 
 
 # ============================================================
