@@ -33,7 +33,7 @@ class Config:
     N: int = 128
 
     # Miscible displacement model parameters kept from the original code.
-    T_end: float = 1.0
+    T_end: float = 2.0
     dt: float = 1e-3
     phi: float = 0.2
 
@@ -65,9 +65,9 @@ class Config:
     # Neural characteristic model parameters.
     # The physical/numerical model parameters above are unchanged. These training
     # parameters can be reduced by environment variables for a quick smoke test.
-    epochs_init: int = 50000
-    epochs_adv: int = 20000
-    epochs_sync: int = 600
+    epochs_init: int = 60000
+    epochs_adv: int = 25000
+    epochs_sync: int = 800
     lr_ncm: float = 5e-4
 
     # VEM parameters
@@ -1109,7 +1109,7 @@ def save_error_history(error_history: List[Dict[str, float]]):
     ax.semilogy(t, linf, label="Linf error")
     ax.set_xlabel("time")
     ax.set_ylabel("error")
-    ax.set_title("Error history: NCM+VEM vs characteristic+Q1 FEM reference")
+    ax.set_title("Error history: DCM+VEM vs characteristic+Q1 FEM reference")
     ax.grid(True, which="both", alpha=0.3)
     ax.legend()
     fig.tight_layout()
