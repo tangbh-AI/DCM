@@ -35,7 +35,7 @@ class Config:
     dt: float = 1e-3
     phi: float = 0.2
 
-    # kappa is a scalar multiplier of the variable permeability field K(x, y).
+    # Scalar multiplier of the variable permeability field K(x, y).
     kappa: float = 1.0
 
     d_m: float = 1e-2
@@ -76,11 +76,10 @@ class Config:
     error_every: int = 10
     make_interactive_plots: bool = False
     save_figures: bool = True
-    output_dir: str = "outputs_variableK_mvem_dcm_vs_traditional_vem"
+    output_dir: str = "outputs_mvem_dcm_vs_traditional_vem"
 
-    # Whether to run the traditional reference solver:
-    # mVEM/VEM Darcy + traditional characteristic tracing + VEM concentration.
-    compare_reference: bool = True
+    # Whether to run traditional characteristic + VEM reference branch.
+    compare_traditional: bool = True
 
     # Reproducibility.
     seed: int = 42
@@ -124,13 +123,13 @@ CFG.make_interactive_plots = bool(
     int(os.getenv("VEM_DCM_INTERACTIVE", "1" if CFG.make_interactive_plots else "0"))
 )
 CFG.save_figures = bool(int(os.getenv("VEM_DCM_SAVE_FIGURES", "1" if CFG.save_figures else "0")))
-CFG.compare_reference = bool(
-    int(os.getenv("VEM_DCM_COMPARE_REFERENCE", "1" if CFG.compare_reference else "0"))
+CFG.compare_traditional = bool(
+    int(os.getenv("VEM_DCM_COMPARE_TRADITIONAL", "1" if CFG.compare_traditional else "0"))
 )
 
 
 # ============================================================
-# 2. Reproducibility and plotting backend
+# 2. Reproducibility, device, plotting backend
 # ============================================================
 if not CFG.make_interactive_plots:
     try:
@@ -170,8 +169,8 @@ def permeability_np(points):
 
         K(x, y) = max{ exp(-((y - 0.5 - 0.1 sin(10x))/0.1)^2), 0.01 }.
 
-    CFG.kappa is kept as a scalar multiplier. With default CFG.kappa=1,
-    this is exactly the plotted field.
+    CFG.kappa is a scalar multiplier. With default CFG.kappa=1, this is
+    exactly the channelized permeability field.
     """
     pts = np.asarray(points, dtype=float)
     x = pts[..., 0]
@@ -195,9 +194,9 @@ _GNORM_P = _gaussian_normalization_on_unit_square(CFG.prod_x, CFG.prod_y, CFG.si
 
 
 def gaussian_well_np(points, x0: float, y0: float, sigma: float, norm: float):
-    pts = np.asarray(points, dtype=float)
-    x = pts[..., 0]
-    y = pts[..., 1]
+    points = np.asarray(points, dtype=float)
+    x = points[..., 0]
+    y = points[..., 1]
     r2 = (x - x0) ** 2 + (y - y0) ** 2
     return np.exp(-r2 / (2.0 * sigma ** 2)) / norm
 
@@ -215,7 +214,7 @@ def q_total_np(points):
 
 
 def mu_np(c):
-    """Viscosity law mu(c) on c in [0, 1], smoothly extended to numerical values."""
+    """Viscosity law mu(c) on c in [0, 1], extended smoothly to numerical values."""
     c = np.asarray(c, dtype=float)
     ratio = (CFG.mu0 / CFG.mu1) ** 0.25
     return CFG.mu0 * (ratio * c + (1.0 - c)) ** (-4.0)
@@ -437,16 +436,16 @@ def assemble_vem_source_vector(space, source_fun: Callable[[np.ndarray], np.ndar
 
 class DarcyNeumannVEMSolver:
     """
-    VEM solver for the pressure equation in the miscible displacement example:
+    VEM Darcy pressure solver for the miscible displacement example:
 
         -div(lambda(c,x) grad p) = q_I - q_P,
         lambda(c,x) = K(x) / mu(c),
         lambda grad p · n = 0,
         integral p dx = 0.
 
-    The Neumann nullspace is fixed by a one-constraint saddle-point system.
-    The resulting pressure is mapped to the structured grid and the velocity
-    used for characteristic tracing is reconstructed by finite differences.
+    The pressure Neumann nullspace is fixed by a one-constraint saddle-point
+    system. Velocity is reconstructed on the structured grid from the pressure
+    gradient for characteristic tracing.
     """
 
     def __init__(self, cfg: Config):
@@ -526,20 +525,18 @@ class DarcyNeumannVEMSolver:
 
 class VEMCharacteristicDiffusionSolver:
     """
-    VEM concentration solver after characteristic backtracking:
+    Concentration solver shared by both compared branches.
+
+    For one time step, after characteristic tracing gives c_char^n:
 
         phi (c^{n+1} - c_char^n) / dt
         - div(d_m grad c^{n+1}) = f^{n+1}.
-
-    The characteristic velocity for phi c_t + u · grad c is u / phi.
-    Departure points are computed by RK4.
 
     Weak form after VEM discretization:
 
         (phi M + dt K) C^{n+1} = phi M C_char + dt F^{n+1}.
 
-    The no-flux concentration boundary condition is natural, so no Dirichlet
-    modification is applied.
+    The velocity for characteristic tracing is u / phi.
     """
 
     def __init__(
@@ -553,7 +550,6 @@ class VEMCharacteristicDiffusionSolver:
         diffusion_func: Callable[[np.ndarray, np.ndarray, np.ndarray], np.ndarray],
         mass_stab_scale: float = 1.0,
         source_quad_order: int = 4,
-        verbose: bool = True,
     ):
         self.space = space
         self.mesh = space.mesh
@@ -572,12 +568,10 @@ class VEMCharacteristicDiffusionSolver:
         v_cell = sample_grid_bilinear(v_grid, cell_bc, L)
         cell_diffusion = diffusion_func(cell_bc, u_cell, v_cell)
 
-        if verbose:
-            print("Assembling VEM mass matrix for concentration...")
+        print("Assembling VEM mass matrix for concentration...")
         self.M = assemble_vem_mass_matrix(space, mass_stab_scale=mass_stab_scale)
 
-        if verbose:
-            print("Assembling VEM diffusion matrix for concentration...")
+        print("Assembling VEM diffusion matrix for concentration...")
         self.K = assemble_vem_diffusion_matrix(space, cell_diffusion=cell_diffusion)
 
         self.A_base = porosity * self.M + dt * self.K
@@ -623,68 +617,26 @@ class VEMCharacteristicDiffusionSolver:
 
 
 # ============================================================
-# 6. Traditional reference solver: characteristic tracing + VEM
+# 6. Traditional characteristic branch using VEM concentration
 # ============================================================
-class VEMTraditionalCharacteristicReferenceSolver:
+class TraditionalCharacteristicVEMBranch:
     """
-    Traditional reference method for concentration:
+    Traditional reference branch:
 
-    - Darcy pressure/velocity is supplied by the same VEM Darcy solver.
-    - Characteristics are traced backward by RK4 using u/phi.
-    - The departure concentration c_char is obtained by direct bilinear
-      interpolation from the previous VEM concentration grid.
-    - The diffusion/source step is solved by the same VEM concentration solver.
+        mVEM/Darcy VEM pressure-velocity
+        + RK4 traditional characteristic tracing
+        + VEM concentration solve.
 
-    This is used to compare with the deep characteristic method:
-
-        mVEM/VEM Darcy + DCM/ELM characteristic synchronization + VEM.
-
-    Therefore, the two branches share pressure solver, velocity reconstruction,
-    VEM space, VEM mass matrix, VEM diffusion matrix, and source quadrature.
-    The main difference is how c_char is represented/evaluated during the
-    characteristic step.
+    This branch does not use the ELM neural representation. It samples the
+    previous VEM grid concentration directly at departure points.
     """
 
-    def __init__(
-        self,
-        cfg: Config,
-        space,
-        u_grid: np.ndarray,
-        v_grid: np.ndarray,
-        diffusion_func: Callable[[np.ndarray, np.ndarray, np.ndarray], np.ndarray],
-    ):
+    def __init__(self, cfg: Config, concentration_solver: VEMCharacteristicDiffusionSolver):
         self.cfg = cfg
-        self.space = space
-        self.points = dof_points(space)
-        self.solver = VEMCharacteristicDiffusionSolver(
-            space=space,
-            dt=cfg.dt,
-            L=cfg.L,
-            porosity=cfg.phi,
-            u_grid=u_grid,
-            v_grid=v_grid,
-            diffusion_func=diffusion_func,
-            mass_stab_scale=cfg.mass_stab_scale,
-            source_quad_order=cfg.vem_quad_order,
-            verbose=False,
-        )
-        self.mass_vec = assemble_vem_source_vector(
-            space,
-            lambda points: np.ones(points.shape[:-1], dtype=float),
-            q=cfg.vem_quad_order,
-        )
+        self.solver = concentration_solver
+        self.points = concentration_solver.points
 
-    @property
-    def M(self):
-        return self.solver.M
-
-    def update_velocity(self, u_grid: np.ndarray, v_grid: np.ndarray):
-        self.solver.update_velocity(u_grid, v_grid)
-
-    def mass(self, c_dof: np.ndarray) -> float:
-        return self.cfg.phi * float(self.mass_vec @ np.asarray(c_dof, dtype=float).reshape(-1))
-
-    def step(self, c_prev_dof: np.ndarray, c_prev_grid: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
+    def step(self, c_prev_dof: np.ndarray, c_prev_grid: np.ndarray):
         dep = self.solver.departure_points()
         c_char_dof = sample_grid_bilinear(c_prev_grid, dep, self.cfg.L).reshape(-1)
         c_char_grid = grid_values_from_points(self.points, c_char_dof, self.cfg.N, self.cfg.L)
@@ -697,7 +649,7 @@ class VEMTraditionalCharacteristicReferenceSolver:
 
         c_new_dof = self.solver.step(c_char_dof=c_char_dof, source_fun=source_current)
         c_new_grid = grid_values_from_points(self.points, c_new_dof, self.cfg.N, self.cfg.L)
-        return c_new_dof.reshape(-1), c_new_grid
+        return c_new_dof.reshape(-1), c_new_grid, c_char_grid
 
 
 # ============================================================
@@ -712,9 +664,8 @@ class ELMNet:
         H(x) = sigma(x W + b),
         c(x) = H(x) beta.
 
-    Training only updates beta by ridge least squares. This replaces the
-    Adam-trained MLP in the original NCM/DCM part, while leaving the VEM/DCM
-    algorithmic structure unchanged.
+    Training only updates beta by ridge least squares. This replaces an
+    Adam-trained MLP while leaving the DCM/VEM algorithmic structure unchanged.
     """
 
     def __init__(
@@ -775,8 +726,7 @@ class ELMNet:
     def prepare_fit(self, points: np.ndarray):
         """
         Precompute the hidden matrix and ridge system for fixed DOF training
-        points. In this code the VEM DOF points do not move, so this is done
-        once before time stepping.
+        points. In this code the VEM DOF points do not move.
         """
         pts = np.asarray(points, dtype=np.float64).reshape(-1, self.input_dim)
         H = self.hidden(pts)
@@ -793,7 +743,7 @@ class ELMNet:
             self._cho = None
 
     def fit(self, points: np.ndarray, values: np.ndarray, use_precomputed: bool = True) -> float:
-        """Fit output weights beta by ridge least squares and return the training MSE."""
+        """Fit output weights beta by ridge least squares and return training MSE."""
         y = np.asarray(values, dtype=np.float64).reshape(-1, 1)
 
         pts = np.asarray(points, dtype=np.float64).reshape(-1, self.input_dim)
@@ -855,41 +805,29 @@ def eval_net_numpy(net: ELMNet, points: np.ndarray) -> np.ndarray:
 # 8. Error metrics and visualization
 # ============================================================
 def compute_error_metrics(
-    c_num_dof: np.ndarray,
-    c_ref_dof: np.ndarray,
-    c_num_grid: np.ndarray,
-    c_ref_grid: np.ndarray,
+    c_deep_grid: np.ndarray,
+    c_trad_grid: np.ndarray,
     M_vem: csr_matrix,
-    mass_num: float,
-    mass_ref: float,
+    mass_deep: float,
+    mass_trad: float,
 ) -> Dict[str, float]:
-    """
-    Compute errors between DCM+VEM and traditional-characteristic+VEM.
-
-    The L2-type error is computed in the VEM DOF ordering by the VEM mass
-    matrix. Linf and RMS are computed on the structured visualization grid.
-    """
-    num_dof = np.asarray(c_num_dof, dtype=float).reshape(-1)
-    ref_dof = np.asarray(c_ref_dof, dtype=float).reshape(-1)
-    diff_dof = num_dof - ref_dof
-
-    l2 = math.sqrt(max(float(diff_dof @ (M_vem @ diff_dof)), 0.0))
-    ref_l2 = math.sqrt(max(float(ref_dof @ (M_vem @ ref_dof)), 0.0))
-    rel_l2 = l2 / (ref_l2 + 1e-14)
-
-    diff_grid = np.asarray(c_num_grid, dtype=float) - np.asarray(c_ref_grid, dtype=float)
-    linf = float(np.max(np.abs(diff_grid)))
-    rms = float(np.sqrt(np.mean(diff_grid ** 2)))
-
+    deep = np.asarray(c_deep_grid, dtype=float).reshape(-1)
+    trad = np.asarray(c_trad_grid, dtype=float).reshape(-1)
+    diff = deep - trad
+    l2 = math.sqrt(max(float(diff @ (M_vem @ diff)), 0.0))
+    trad_l2 = math.sqrt(max(float(trad @ (M_vem @ trad)), 0.0))
+    rel_l2 = l2 / (trad_l2 + 1e-14)
+    linf = float(np.max(np.abs(diff)))
+    rms = float(np.sqrt(np.mean(diff ** 2)))
     return {
         "l2": l2,
         "rel_l2": rel_l2,
         "linf": linf,
         "rms": rms,
-        "mass_num": float(mass_num),
-        "mass_ref": float(mass_ref),
-        "mass_abs_err": abs(float(mass_num) - float(mass_ref)),
-        "mass_rel_err": abs(float(mass_num) - float(mass_ref)) / (abs(float(mass_ref)) + 1e-14),
+        "mass_deep": float(mass_deep),
+        "mass_trad": float(mass_trad),
+        "mass_abs_err": abs(float(mass_deep) - float(mass_trad)),
+        "mass_rel_err": abs(float(mass_deep) - float(mass_trad)) / (abs(float(mass_trad)) + 1e-14),
     }
 
 
@@ -913,7 +851,7 @@ def save_permeability_plot(X, Y, K_grid):
     ax.set_aspect("equal")
     fig.colorbar(im, ax=ax)
     fig.tight_layout()
-    _save_or_show(fig, "outputs_variableK_vem_dcm_fem/permeability_K.png")
+    _save_or_show(fig, "permeability_K.png")
 
 
 def save_snapshot(
@@ -927,8 +865,10 @@ def save_snapshot(
     X,
     Y,
     x,
+    title_prefix="DCM+VEM",
 ):
-    mid_j = N // 2
+    nloc = c_grid.shape[0]
+    mid_j = nloc // 2
 
     fig, axes = plt.subplots(2, 4, figsize=(23, 10))
 
@@ -949,7 +889,7 @@ def save_snapshot(
     axes[0, 2].set_title("Pressure contours")
     axes[0, 2].set_aspect("equal")
 
-    skip = max(1, N // 24)
+    skip = max(1, nloc // 24)
     axes[0, 3].quiver(
         X[::skip, ::skip],
         Y[::skip, ::skip],
@@ -981,11 +921,11 @@ def save_snapshot(
     )
     axes[1, 1].plot(CFG.inj_x, CFG.inj_y, "ko", markersize=5)
     axes[1, 1].plot(CFG.prod_x, CFG.prod_y, "ks", markersize=5)
-    axes[1, 1].set_title(f"DCM/ELM + VEM concentration, t={current_time:.3f}")
+    axes[1, 1].set_title(f"{title_prefix} concentration c_h, t={current_time:.3f}")
     axes[1, 1].set_aspect("equal")
     fig.colorbar(im2, ax=axes[1, 1])
 
-    axes[1, 2].plot(x, c_grid[:, mid_j], label="DCM/ELM + VEM concentration")
+    axes[1, 2].plot(x, c_grid[:, mid_j], label=f"{title_prefix} concentration")
     axes[1, 2].set_ylim(-0.05, 1.05)
     axes[1, 2].set_title("Centerline y = L/2")
     axes[1, 2].legend()
@@ -1000,31 +940,31 @@ def save_snapshot(
         axx.set_ylabel("y")
 
     fig.tight_layout()
-    _save_or_show(fig, f"snapshot_step_{step:06d}.png")
+    _save_or_show(fig, f"snapshot_{title_prefix.replace('+', '_')}_step_{step:06d}.png")
 
 
 def save_comparison_snapshot(
     step: int,
     current_time: float,
-    c_num_grid: np.ndarray,
-    c_ref_grid: np.ndarray,
+    c_deep_grid: np.ndarray,
+    c_trad_grid: np.ndarray,
     X: np.ndarray,
     Y: np.ndarray,
     x: np.ndarray,
     metrics: Dict[str, float],
 ):
-    diff = c_num_grid - c_ref_grid
-    mid_j = N // 2
+    diff = c_deep_grid - c_trad_grid
+    mid_j = c_deep_grid.shape[1] // 2
 
     fig, axes = plt.subplots(1, 4, figsize=(22, 4.8))
 
-    im0 = axes[0].pcolormesh(X, Y, c_num_grid, shading="auto", cmap="viridis", vmin=0.0, vmax=1.0)
-    axes[0].set_title("mVEM + DCM/ELM + VEM")
+    im0 = axes[0].pcolormesh(X, Y, c_deep_grid, shading="auto", cmap="viridis", vmin=0.0, vmax=1.0)
+    axes[0].set_title("mVEM+DCM+VEM c")
     axes[0].set_aspect("equal")
     fig.colorbar(im0, ax=axes[0])
 
-    im1 = axes[1].pcolormesh(X, Y, c_ref_grid, shading="auto", cmap="viridis", vmin=0.0, vmax=1.0)
-    axes[1].set_title("Reference: mVEM + characteristic + VEM")
+    im1 = axes[1].pcolormesh(X, Y, c_trad_grid, shading="auto", cmap="viridis", vmin=0.0, vmax=1.0)
+    axes[1].set_title("mVEM+Traditional characteristic+VEM c")
     axes[1].set_aspect("equal")
     fig.colorbar(im1, ax=axes[1])
 
@@ -1037,8 +977,8 @@ def save_comparison_snapshot(
     axes[2].set_aspect("equal")
     fig.colorbar(im2, ax=axes[2])
 
-    axes[3].plot(x, c_num_grid[:, mid_j], label="DCM/ELM + VEM")
-    axes[3].plot(x, c_ref_grid[:, mid_j], "--", label="Traditional char. + VEM")
+    axes[3].plot(x, c_deep_grid[:, mid_j], label="mVEM+DCM+VEM")
+    axes[3].plot(x, c_trad_grid[:, mid_j], "--", label="mVEM+Char+VEM")
     axes[3].set_ylim(-0.05, 1.05)
     axes[3].set_title("Centerline comparison, y=L/2")
     axes[3].set_xlabel("x")
@@ -1051,14 +991,14 @@ def save_comparison_snapshot(
         ax.set_ylabel("y")
 
     fig.tight_layout()
-    _save_or_show(fig, f"comparison_step_{step:06d}.png")
+    _save_or_show(fig, f"comparison_dcm_vs_traditional_vem_step_{step:06d}.png")
 
 
 def save_error_history(error_history: List[Dict[str, float]]):
     if not error_history:
         return
     if CFG.save_figures:
-        csv_path = os.path.join(CFG.output_dir, "error_history.csv")
+        csv_path = os.path.join(CFG.output_dir, "error_history_dcm_vs_traditional_vem.csv")
         keys = list(error_history[0].keys())
         with open(csv_path, "w", encoding="utf-8") as f:
             f.write(",".join(keys) + "\n")
@@ -1071,16 +1011,16 @@ def save_error_history(error_history: List[Dict[str, float]]):
     linf = np.array([row["linf"] for row in error_history], dtype=float)
 
     fig, ax = plt.subplots(1, 1, figsize=(7.5, 5.0))
-    ax.semilogy(t, l2, label="L2 error")
-    ax.semilogy(t, rel_l2, label="Relative L2 error")
-    ax.semilogy(t, linf, label="Linf error")
+    ax.semilogy(t, l2, label="L2 difference")
+    ax.semilogy(t, rel_l2, label="Relative L2 difference")
+    ax.semilogy(t, linf, label="Linf difference")
     ax.set_xlabel("time")
-    ax.set_ylabel("error")
-    ax.set_title("Error history: DCM/ELM characteristic vs traditional characteristic")
+    ax.set_ylabel("difference")
+    ax.set_title("Difference history: mVEM+DCM+VEM vs mVEM+Char+VEM")
     ax.grid(True, which="both", alpha=0.3)
     ax.legend()
     fig.tight_layout()
-    _save_or_show(fig, "error_history.png")
+    _save_or_show(fig, "error_history_dcm_vs_traditional_vem.png")
 
 
 # ============================================================
@@ -1101,32 +1041,36 @@ def main(cfg: Config):
             "This full-grid visualization and neural synchronization script currently assumes vem_order=1."
         )
 
-    print("\n[Stage 2] Building pressure VEM/mVEM solver with variable permeability K(x,y)...")
+    print("\n[Stage 2] Building mVEM/Darcy VEM pressure-velocity solver with variable permeability K(x,y)...")
     darcy_solver = DarcyNeumannVEMSolver(cfg)
 
     x = np.linspace(0.0, cfg.L, cfg.N)
     y = np.linspace(0.0, cfg.L, cfg.N)
     X, Y = np.meshgrid(x, y, indexing="ij")
+    pts_grid_np = np.stack([X.ravel(), Y.ravel()], axis=1)
     K_grid_fixed = permeability_np(np.stack([X, Y], axis=-1))
     save_permeability_plot(X, Y, K_grid_fixed)
 
-    C_prev_dof = np.zeros(c_dof_pts.shape[0], dtype=np.float64)
-    C_prev_grid = grid_values_from_points(c_dof_pts, C_prev_dof, cfg.N, cfg.L)
+    # Initial concentration: c(x,y,0)=0 for both methods.
+    C_deep_dof = np.zeros(c_dof_pts.shape[0], dtype=np.float64)
+    C_deep_grid = grid_values_from_points(c_dof_pts, C_deep_dof, cfg.N, cfg.L)
 
-    darcy = darcy_solver.solve(C_prev_grid)
-    p_grid = darcy["p_grid"]
-    u_grid = darcy["u_grid"]
-    v_grid = darcy["v_grid"]
-    speed_grid = darcy["speed_grid"]
-    K_grid = darcy["K_grid"]
+    C_trad_dof = np.zeros(c_dof_pts.shape[0], dtype=np.float64)
+    C_trad_grid = grid_values_from_points(c_dof_pts, C_trad_dof, cfg.N, cfg.L)
 
-    # D(u) = d_m I in this example.
-    # If velocity-dependent dispersion is used later, this matrix should be
-    # reassembled after every velocity update.
+    darcy_init = darcy_solver.solve(C_deep_grid)
+    p_grid = darcy_init["p_grid"]
+    u_grid = darcy_init["u_grid"]
+    v_grid = darcy_init["v_grid"]
+    speed_grid = darcy_init["speed_grid"]
+    K_grid = darcy_init["K_grid"]
+
+    # D(u) = d_m I in this example. If you later use velocity-dependent
+    # dispersion, the VEM diffusion matrix and A_base should be updated each step.
     def diffusion_func(points, u, v):
         return cfg.d_m * np.ones(points.shape[0], dtype=float)
 
-    print("\n[Stage 3] Building VEM characteristic-diffusion solver for DCM/ELM branch...")
+    print("\n[Stage 3] Building shared VEM characteristic-diffusion solver for concentration...")
     vem_c_solver = VEMCharacteristicDiffusionSolver(
         space=space_c,
         dt=cfg.dt,
@@ -1137,7 +1081,6 @@ def main(cfg: Config):
         diffusion_func=diffusion_func,
         mass_stab_scale=cfg.mass_stab_scale,
         source_quad_order=cfg.vem_quad_order,
-        verbose=True,
     )
 
     mass_vec_c = assemble_vem_source_vector(
@@ -1146,25 +1089,13 @@ def main(cfg: Config):
         q=cfg.vem_quad_order,
     )
 
-    print("\n[Stage 4] Preparing traditional reference solver: mVEM Darcy + characteristic + VEM...")
-    ref_solver = None
-    C_ref_dof = None
-    C_ref_grid = None
+    print("\n[Stage 4] Preparing traditional branch: mVEM + RK4 characteristic + VEM...")
+    trad_branch = None
     error_history: List[Dict[str, float]] = []
-    if cfg.compare_reference:
-        C_ref_dof = np.zeros(c_dof_pts.shape[0], dtype=np.float64)
-        C_ref_grid = grid_values_from_points(c_dof_pts, C_ref_dof, cfg.N, cfg.L)
-        ref_solver = VEMTraditionalCharacteristicReferenceSolver(
-            cfg=cfg,
-            space=space_c,
-            u_grid=u_grid,
-            v_grid=v_grid,
-            diffusion_func=diffusion_func,
-        )
+    if cfg.compare_traditional:
+        trad_branch = TraditionalCharacteristicVEMBranch(cfg, vem_c_solver)
 
-    print("\n[Stage 5] Preparing ELM neural characteristic representation...")
-    pts_grid_np = np.stack([X.ravel(), Y.ravel()], axis=1)
-
+    print("\n[Stage 5] Preparing deep characteristic branch: mVEM + DCM/ELM + VEM...")
     net_c = ELMNet(
         input_dim=2,
         hidden_dim=cfg.elm_hidden_dim,
@@ -1188,7 +1119,7 @@ def main(cfg: Config):
     print(f"ELM init fit MSE: {loss_init_value:.3e}")
 
     c0_grid = net_c.predict(pts_grid_np).reshape(cfg.N, cfg.N)
-    save_snapshot(0, 0.0, p_grid, u_grid, v_grid, c0_grid, K_grid, X, Y, x)
+    save_snapshot(0, 0.0, p_grid, u_grid, v_grid, c0_grid, K_grid, X, Y, x, title_prefix="DCM+VEM")
 
     print("\n[Stage 7] Time stepping: compare traditional characteristic and deep characteristic...")
     main_bar = tqdm(range(1, num_steps + 1), desc="Time stepping", ncols=145)
@@ -1196,92 +1127,83 @@ def main(cfg: Config):
     for step in main_bar:
         current_time = step * cfg.dt
 
-        # ------------------------------------------------------------------
-        # A. DCM/ELM + VEM solution: update Darcy pressure and velocity using
-        #    the latest DCM/ELM+VEM concentration.
-        # ------------------------------------------------------------------
-        darcy = darcy_solver.solve(C_prev_grid)
-        p_grid = darcy["p_grid"]
-        u_grid = darcy["u_grid"]
-        v_grid = darcy["v_grid"]
-        speed_grid = darcy["speed_grid"]
-        K_grid = darcy["K_grid"]
+        # ================================================================
+        # A. Deep branch: mVEM/Darcy VEM + DCM/ELM characteristic + VEM
+        # ================================================================
+        darcy_deep = darcy_solver.solve(C_deep_grid)
+        p_grid = darcy_deep["p_grid"]
+        u_grid = darcy_deep["u_grid"]
+        v_grid = darcy_deep["v_grid"]
+        speed_grid = darcy_deep["speed_grid"]
+        K_grid = darcy_deep["K_grid"]
+
         vem_c_solver.update_velocity(u_grid, v_grid)
 
-        # B. Deep characteristic tracing through the neural representation.
-        #    To save memory, only beta is copied. W, b and cached H are fixed.
-        beta_prev = net_c.beta.copy()
-        dep_np = vem_c_solver.departure_points()
-        beta_current = net_c.beta
-        net_c.beta = beta_prev
-        C_char_target = net_c.predict(dep_np).reshape(-1, 1)
-        net_c.beta = beta_current
+        # Deep/neural characteristic tracing: use old ELM representation at
+        # departure points, then synchronize the advected field onto VEM DOFs.
+        net_c_prev = copy.deepcopy(net_c)
+        dep_deep = vem_c_solver.departure_points()
+        C_char_target_deep = net_c_prev.predict(dep_deep).reshape(-1, 1)
 
         loss_adv_value = net_c.fit(
             c_dof_pts,
-            C_char_target,
+            C_char_target_deep,
             use_precomputed=True,
         )
+        C_char_dof_deep = net_c.predict(c_dof_pts).reshape(-1)
 
-        C_char_dof = net_c.predict(c_dof_pts).reshape(-1)
-
-        # C. Source term for miscible displacement:
-        #       f(c) = (c^I - c) q_I, with c^I = 1.
-        #    Here c is the deep-characteristic advected concentration.
-        def source_current(points):
+        def source_current_deep(points):
             c_eval = eval_net_numpy(net_c, points)
             return (cfg.c_inj - c_eval) * qI_np(points)
 
-        # D. Time-difference + VEM solve with natural no-flux boundary condition.
-        C_new_dof = vem_c_solver.step(
-            c_char_dof=C_char_dof,
-            source_fun=source_current,
+        C_new_dof_deep = vem_c_solver.step(
+            c_char_dof=C_char_dof_deep,
+            source_fun=source_current_deep,
         )
-        C_prev_dof = C_new_dof.reshape(-1)
-        C_prev_grid = grid_values_from_points(c_dof_pts, C_prev_dof, cfg.N, cfg.L)
+        C_deep_dof = C_new_dof_deep.reshape(-1)
+        C_deep_grid = grid_values_from_points(c_dof_pts, C_deep_dof, cfg.N, cfg.L)
 
-        # E. Synchronize the VEM solution back to the neural field.
+        # Synchronize the implicit VEM solution back to the neural field.
         loss_sync_value = net_c.fit(
             c_dof_pts,
-            C_prev_dof.reshape(-1, 1),
+            C_deep_dof.reshape(-1, 1),
             use_precomputed=True,
         )
 
-        # ------------------------------------------------------------------
-        # F. Traditional reference solution:
-        #    mVEM Darcy + RK4 characteristic tracing + VEM concentration.
-        #    This branch does not use the neural model.
-        # ------------------------------------------------------------------
+        # ================================================================
+        # B. Traditional branch: mVEM/Darcy VEM + classical RK4 characteristic + VEM
+        # ================================================================
         latest_metrics = None
-        if cfg.compare_reference and ref_solver is not None and C_ref_dof is not None and C_ref_grid is not None:
-            darcy_ref = darcy_solver.solve(C_ref_grid)
-            ref_solver.update_velocity(darcy_ref["u_grid"], darcy_ref["v_grid"])
-            C_ref_dof, C_ref_grid = ref_solver.step(C_ref_dof, C_ref_grid)
+        if cfg.compare_traditional and trad_branch is not None:
+            darcy_trad = darcy_solver.solve(C_trad_grid)
+            u_trad_grid = darcy_trad["u_grid"]
+            v_trad_grid = darcy_trad["v_grid"]
+            vem_c_solver.update_velocity(u_trad_grid, v_trad_grid)
+
+            C_trad_dof, C_trad_grid, _ = trad_branch.step(C_trad_dof, C_trad_grid)
 
             if step == 1 or step % max(1, cfg.error_every) == 0 or step == num_steps:
-                mass_num = cfg.phi * float(mass_vec_c @ C_prev_dof)
-                mass_ref = ref_solver.mass(C_ref_dof)
+                mass_deep = cfg.phi * float(mass_vec_c @ C_deep_dof)
+                mass_trad = cfg.phi * float(mass_vec_c @ C_trad_dof)
                 latest_metrics = compute_error_metrics(
-                    C_prev_dof,
-                    C_ref_dof,
-                    C_prev_grid,
-                    C_ref_grid,
-                    ref_solver.M,
-                    mass_num=mass_num,
-                    mass_ref=mass_ref,
+                    C_deep_grid,
+                    C_trad_grid,
+                    vem_c_solver.M,
+                    mass_deep=mass_deep,
+                    mass_trad=mass_trad,
                 )
                 latest_metrics.update({"step": step, "time": current_time})
                 error_history.append(latest_metrics)
 
         if step == 1 or step % max(1, num_steps // 50) == 0 or step == num_steps:
-            mass_c = cfg.phi * float(mass_vec_c @ C_prev_dof)
+            mass_deep_now = cfg.phi * float(mass_vec_c @ C_deep_dof)
             postfix = dict(
                 t=f"{current_time:.3f}",
                 adv=f"{loss_adv_value:.2e}",
                 sync=f"{loss_sync_value:.2e}",
-                cmin=f"{C_prev_grid.min():.2e}",
-                cmax=f"{C_prev_grid.max():.2e}",
-                mass=f"{mass_c:.3e}",
+                deep_min=f"{C_deep_grid.min():.2e}",
+                deep_max=f"{C_deep_grid.max():.2e}",
+                mass=f"{mass_deep_now:.3e}",
             )
             if latest_metrics is not None:
                 postfix.update(
@@ -1298,87 +1220,73 @@ def main(cfg: Config):
                 p_grid,
                 u_grid,
                 v_grid,
-                C_prev_grid,
+                C_deep_grid,
                 K_grid,
                 X,
                 Y,
                 x,
+                title_prefix="DCM+VEM",
             )
-            if cfg.compare_reference and ref_solver is not None and C_ref_dof is not None and C_ref_grid is not None:
+            if cfg.compare_traditional and trad_branch is not None:
                 if latest_metrics is None:
-                    mass_num = cfg.phi * float(mass_vec_c @ C_prev_dof)
-                    mass_ref = ref_solver.mass(C_ref_dof)
+                    mass_deep = cfg.phi * float(mass_vec_c @ C_deep_dof)
+                    mass_trad = cfg.phi * float(mass_vec_c @ C_trad_dof)
                     latest_metrics = compute_error_metrics(
-                        C_prev_dof,
-                        C_ref_dof,
-                        C_prev_grid,
-                        C_ref_grid,
-                        ref_solver.M,
-                        mass_num=mass_num,
-                        mass_ref=mass_ref,
+                        C_deep_grid,
+                        C_trad_grid,
+                        vem_c_solver.M,
+                        mass_deep=mass_deep,
+                        mass_trad=mass_trad,
                     )
                 save_comparison_snapshot(
                     step,
                     current_time,
-                    C_prev_grid,
-                    C_ref_grid,
+                    C_deep_grid,
+                    C_trad_grid,
                     X,
                     Y,
                     x,
                     latest_metrics,
                 )
 
-    print("\n[Stage 8] Final diagnostic report for the variable-permeability benchmark...")
-    mass_c = cfg.phi * float(mass_vec_c @ C_prev_dof)
+    print("\n[Stage 8] Final diagnostic report for DCM vs traditional characteristic benchmark...")
+    mass_deep = cfg.phi * float(mass_vec_c @ C_deep_dof)
     print("=" * 80)
-    print(f"Final time                                       : {cfg.T_end:.6e}")
-    print(f"Permeability range K(x,y)                        : [{K_grid.min():.6e}, {K_grid.max():.6e}]")
-    print(f"Pressure range, DCM/ELM branch                   : [{p_grid.min():.6e}, {p_grid.max():.6e}]")
-    print(f"Velocity magnitude range, DCM/ELM branch         : [{speed_grid.min():.6e}, {speed_grid.max():.6e}]")
-    print(f"Concentration range, mVEM+DCM/ELM+VEM            : [{C_prev_grid.min():.6e}, {C_prev_grid.max():.6e}]")
-    print(f"Porosity-weighted concentration mass, DCM/ELM     : {mass_c:.6e}")
+    print(f"Final time                                           : {cfg.T_end:.6e}")
+    print(f"Permeability range K(x,y)                            : [{K_grid.min():.6e}, {K_grid.max():.6e}]")
+    print(f"Pressure range, deep branch                          : [{p_grid.min():.6e}, {p_grid.max():.6e}]")
+    print(f"Velocity magnitude range, deep branch                : [{speed_grid.min():.6e}, {speed_grid.max():.6e}]")
+    print(f"Concentration range, mVEM+DCM+VEM                    : [{C_deep_grid.min():.6e}, {C_deep_grid.max():.6e}]")
+    print(f"Porosity-weighted concentration mass, mVEM+DCM+VEM   : {mass_deep:.6e}")
 
-    if cfg.compare_reference and ref_solver is not None and C_ref_dof is not None and C_ref_grid is not None:
-        mass_ref = ref_solver.mass(C_ref_dof)
+    if cfg.compare_traditional and trad_branch is not None:
+        mass_trad = cfg.phi * float(mass_vec_c @ C_trad_dof)
         final_metrics = compute_error_metrics(
-            C_prev_dof,
-            C_ref_dof,
-            C_prev_grid,
-            C_ref_grid,
-            ref_solver.M,
-            mass_num=mass_c,
-            mass_ref=mass_ref,
+            C_deep_grid,
+            C_trad_grid,
+            vem_c_solver.M,
+            mass_deep=mass_deep,
+            mass_trad=mass_trad,
         )
         print("-" * 80)
-        print("Reference solver: mVEM Darcy + RK4 traditional characteristic tracing + VEM concentration")
-        print(f"Concentration range, traditional char.+VEM        : [{C_ref_grid.min():.6e}, {C_ref_grid.max():.6e}]")
-        print(f"Porosity-weighted concentration mass, reference   : {mass_ref:.6e}")
-        print(f"L2 error ||c_DCM-c_ref|| based on VEM mass matrix : {final_metrics['l2']:.6e}")
-        print(f"Relative L2 error                                : {final_metrics['rel_l2']:.6e}")
-        print(f"Linf error on grid                               : {final_metrics['linf']:.6e}")
-        print(f"Grid RMS error                                   : {final_metrics['rms']:.6e}")
-        print(f"Mass absolute error                              : {final_metrics['mass_abs_err']:.6e}")
-        print(f"Mass relative error                              : {final_metrics['mass_rel_err']:.6e}")
+        print("Traditional branch: mVEM/Darcy VEM + RK4 characteristic tracing + VEM concentration")
+        print(f"Concentration range, traditional branch              : [{C_trad_grid.min():.6e}, {C_trad_grid.max():.6e}]")
+        print(f"Porosity-weighted concentration mass, traditional    : {mass_trad:.6e}")
+        print(f"L2 difference ||c_DCM-c_trad||                       : {final_metrics['l2']:.6e}")
+        print(f"Relative L2 difference                               : {final_metrics['rel_l2']:.6e}")
+        print(f"Linf difference                                      : {final_metrics['linf']:.6e}")
+        print(f"Grid RMS difference                                  : {final_metrics['rms']:.6e}")
+        print(f"Mass absolute difference                             : {final_metrics['mass_abs_err']:.6e}")
+        print(f"Mass relative difference                             : {final_metrics['mass_rel_err']:.6e}")
         save_error_history(error_history)
-    print("No analytic exact solution is prescribed; errors above are against the traditional characteristic + VEM reference.")
-    if cfg.save_figures:
-        print(f"Figures and error_history.csv are saved in: {os.path.abspath(cfg.output_dir)}")
-    print("=" * 80)
-
-    # Final fields and comparison.
-    if cfg.compare_reference and ref_solver is not None and C_ref_dof is not None and C_ref_grid is not None:
-        final_metrics = compute_error_metrics(
-            C_prev_dof,
-            C_ref_dof,
-            C_prev_grid,
-            C_ref_grid,
-            ref_solver.M,
-            mass_num=mass_c,
-            mass_ref=ref_solver.mass(C_ref_dof),
-        )
-        save_comparison_snapshot(num_steps, cfg.T_end, C_prev_grid, C_ref_grid, X, Y, x, final_metrics)
+        save_comparison_snapshot(num_steps, cfg.T_end, C_deep_grid, C_trad_grid, X, Y, x, final_metrics)
     else:
-        save_snapshot(num_steps, cfg.T_end, p_grid, u_grid, v_grid, C_prev_grid, K_grid, X, Y, x)
+        save_snapshot(num_steps, cfg.T_end, p_grid, u_grid, v_grid, C_deep_grid, K_grid, X, Y, x)
+
+    print("No analytic exact solution is prescribed; differences above are against the traditional characteristic + VEM branch.")
+    if cfg.save_figures:
+        print(f"Figures and error history CSV are saved in: {os.path.abspath(cfg.output_dir)}")
+    print("=" * 80)
 
     if cfg.make_interactive_plots:
         plt.show()
