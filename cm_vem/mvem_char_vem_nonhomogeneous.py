@@ -14,7 +14,7 @@ Darcy model solved here:
     K^{-1} u + grad p = g_f     in Omega
     div u = f                   in Omega
     u . n = g                   on boundary
-    mean(p) = 0
+    p[0] = 0                    (fix constant-pressure nullspace)
 
 For a homogeneous Darcy equation, set g_f_fun = lambda pts: zeros_like(pts).
 
@@ -224,8 +224,8 @@ class ProblemData:
     c_inlet: Callable[[Array, float], Array]
     c_source: Callable[[Array, float], Array]
     source_is_zero: bool = True
-    phi: float = 1.0
-    d_m: float = 2e-4
+    phi: float = 0.1
+    d_m: float = 1e-4
     L: float = 1.0
 
 
@@ -244,13 +244,15 @@ def channel_permeability_scalar(pts: Array) -> Array:
 def default_channel_problem(
     L: float = 1.0,
     inflow_flux: float = 1.0,
-    phi: float = 1.0,
-    d_m: float = 2e-4,
+    phi: float = 0.1,
+    d_m: float = 1e-4,
     inlet_center: float = 0.5,
     inlet_width: float = 0.075,
     f_amp: float = 0.65,
     gf_amp: float = 0.25,
     source_amp: float = 0.85,
+    sigma_source: float = 0.005,
+    source_strength: float = 0.001,
 ) -> ProblemData:
     """Non-homogeneous Darcy miscible-displacement benchmark.
 
@@ -261,13 +263,14 @@ def default_channel_problem(
     Darcy part:
         K^{-1} u + grad p = g_f,
         div u = f,
-        u.n = g on boundary,
-        mean(p) = 0.
+        u.n = g on boundary.
 
-    Here f, g_f and the concentration source s are all nonzero.  The chosen f
-    has zero integral over the unit square, so it is compatible with the net
-    left-right boundary flux.  The left boundary injects fluid/tracer and the
-    heterogeneous high-K channel steers the plume to the right.
+    The pressure is fixed at zero in the first element (p[0] = 0) to remove
+    the constant-pressure nullspace.
+
+    Point sources:  +source_strength at (0,0.5), -source_strength at (1,0.5).
+    The default source_strength = 0.001 gives a crossing time of ~8-10 s.
+    Decrease it further to slow down the flow.
     """
 
     def K_fun(pts: Array) -> Array:
@@ -289,24 +292,29 @@ def default_channel_problem(
     def channel_y(x: Array) -> Array:
         return 0.5 + 0.1 * np.sin(10.0 * x)
 
-    def div_u(pts: Array) -> Array:
-        """Nonzero mass source f with zero total integral.
-
-        Positive and negative regions are arranged so that the prescribed
-        boundary flux remains globally compatible:
-            integral_Omega f dx = integral_boundary g ds = 0.
-        """
+    # Shared narrow-Gaussian approximating a 2D Dirac delta.
+    # The integral over R^2 is normalised to 1.
+    def _point_source(pts: Array, x0: float, y0: float, sigma: float) -> Array:
         pts = np.atleast_2d(pts)
         x, y = pts[:, 0], pts[:, 1]
-        return f_amp * np.sin(2.0 * np.pi * x / L) * np.sin(np.pi * y / L)
+        r2 = (x - x0) ** 2 + (y - y0) ** 2
+        norm = 1.0 / (2.0 * np.pi * sigma ** 2)
+        return norm * np.exp(-r2 / (2.0 * sigma ** 2))
+
+    def div_u(pts: Array) -> Array:
+        """Point source +1 at (0, 0.5) and point sink -1 at (1, 0.5).
+
+        The two point sources have zero total integral, so the Darcy
+        compatibility condition ``integral_Omega f = integral_boundary g``
+        is satisfied when the boundary flux is zero.
+        """
+        return source_strength * (_point_source(pts, 0.0, 0.5, sigma_source)
+                - _point_source(pts, 1.0, 0.5, sigma_source))
 
     def g_f(pts: Array) -> Array:
         """Nonzero body-force term in the Darcy momentum equation."""
         pts = np.atleast_2d(pts)
-        x, y = pts[:, 0], pts[:, 1]
         out = np.zeros((pts.shape[0], 2), dtype=float)
-        out[:, 0] = gf_amp * np.sin(np.pi * x / L) * np.sin(2.0 * np.pi * y / L)
-        out[:, 1] = 0.5 * gf_amp * np.cos(2.0 * np.pi * x / L) * np.sin(np.pi * y / L)
         return out
 
     def boundary_flux(pts: Array) -> Array:
@@ -321,12 +329,7 @@ def default_channel_problem(
         so the net inflow and outflow still balance.
         """
         pts = np.atleast_2d(pts)
-        x, y = pts[:, 0], pts[:, 1]
         out = np.zeros(pts.shape[0], dtype=float)
-        tol = 1e-12 * max(1.0, L)
-        modulation = 1.0 + 0.20 * np.sin(2.0 * np.pi * y / L)
-        out[np.abs(x - 0.0) <= tol] = -inflow_flux * modulation[np.abs(x - 0.0) <= tol]
-        out[np.abs(x - L) <= tol] = inflow_flux * modulation[np.abs(x - L) <= tol]
         return out
 
     def c_initial(pts: Array) -> Array:
@@ -334,7 +337,7 @@ def default_channel_problem(
         # A very small seed near the left part of the high-permeability channel
         # makes the first frames less empty while still representing an injected tracer.
         x, y = pts[:, 0], pts[:, 1]
-        return 0.02 * np.exp(-((x - 0.08 * L) / (0.06 * L)) ** 2
+        return 0 * np.exp(-((x - 0.08 * L) / (0.06 * L)) ** 2
                              -((y - channel_y(x)) / 0.055) ** 2)
 
     def c_inlet(pts: Array, t: float) -> Array:
@@ -344,23 +347,24 @@ def default_channel_problem(
         pulse = 0.85 + 0.15 * np.sin(2.0 * np.pi * t / 0.8)
         return pulse * np.exp(-((y - inlet_center) / inlet_width) ** 2)
 
-    def c_source(pts: Array, t: float) -> Array:
-        """Nonzero concentration source s(x,y,t).
+    def c_source(pts: Array, t: float, c: Optional[Array] = None) -> Array:
+        """Concentration source s(x,y,t) = (1-c)*q at the left point source.
 
-        The source is placed near the left entrance of the high-K channel, so the
-        produced tracer is visibly carried rightward by the Darcy velocity.  A
-        weak sink near the outlet prevents the clipped concentration from becoming
-        uniformly one in long runs.
+        At (x,y) = (0, 0.5) the Darcy mass source is q = div_u = +1
+        (fluid injection).  The injected fluid carries tracer at concentration 1,
+        giving a tracer source f = (1 - c) * q = 1 - c at that point.
+
+        At (x,y) = (1, 0.5) the Darcy mass sink q = div_u = -1 removes fluid
+        but adds no tracer, so f = 0 there.
+
+        Outside these two points both q = 0 and f = 0.
         """
         pts = np.atleast_2d(pts)
-        x, y = pts[:, 0], pts[:, 1]
-        yc = channel_y(x)
-        production = source_amp * np.exp(-((x - 0.14 * L) / (0.075 * L)) ** 2
-                                         -((y - yc) / 0.060) ** 2)
-        sink = 0.12 * source_amp * np.exp(-((x - 0.86 * L) / (0.10 * L)) ** 2
-                                          -((y - yc) / 0.090) ** 2)
-        time_factor = 0.75 + 0.25 * np.sin(2.0 * np.pi * t / 0.8)
-        return time_factor * production - sink
+        if c is None:
+            return np.zeros(pts.shape[0], dtype=float)
+        c_arr = np.atleast_1d(np.asarray(c, dtype=float))
+        # f = (1-c) * q, with q = source_strength localised at (0, 0.5)
+        return source_strength * (1.0 - c_arr) * _point_source(pts, 0.0, 0.5, sigma_source)
 
     return ProblemData(K_fun, K_inv_fun, div_u, g_f, boundary_flux,
                        c_initial, c_inlet, c_source, source_is_zero=False,
@@ -539,13 +543,15 @@ def solve_darcy_mixed_vem(mesh: MeshData, pde: ProblemData) -> DarcyResult:
 
     A = coo_matrix((ssA, (iiA, jjA)), shape=(NNdofA, NNdofA)).tocsr()
     B = coo_matrix((ssB, (iiB, jjB)), shape=(NNdofA, NNdofB)).tocsr()
-    d = mesh.area.reshape(-1, 1)
+    # Fix p[0] = 0 to remove the constant-pressure nullspace (instead of mean(p)=0).
+    e0 = np.zeros((NNdofB, 1))
+    e0[0, 0] = 1.0
     zeroBB = csr_matrix((NNdofB, NNdofB))
     zeroA1 = csr_matrix((NNdofA, 1))
     system = bmat([
         [A, B, zeroA1],
-        [B.T, zeroBB, csr_matrix(d)],
-        [zeroA1.T, csr_matrix(d.T), csr_matrix((1,1))]
+        [B.T, zeroBB, csr_matrix(e0)],
+        [zeroA1.T, csr_matrix(e0.T), csr_matrix((1, 1))]
     ], format="csr")
     ff = np.concatenate([rhs_u, rhs_p, np.array([0.0])])
 
@@ -588,8 +594,6 @@ def solve_darcy_mixed_vem(mesh: MeshData, pde: ProblemData) -> DarcyResult:
 
     uh = sol[:NNdofA]
     ph = -sol[NNdofA:NNdofA + NNdofB]
-    # Remove tiny residual mean drift.
-    ph -= float(np.sum(ph * mesh.area) / np.sum(mesh.area))
 
     info = {
         "mesh": mesh, "Ph": Ph, "elem2dof": elem2dof, "local_meta": local_meta,
@@ -836,7 +840,8 @@ def solve_transport_characteristic_vem(mesh: MeshData, pde: ProblemData, darcy: 
     umax = max(float(np.max(speed)), 1e-14)
     dt0 = dt_cfl * h / umax
     nsteps = max(1, int(math.ceil(T_end / dt0)))
-    dt = T_end / nsteps
+    # dt = T_end / nsteps
+    dt = T_end / 100
 
     vel = cell_center_sampler(mesh, u_cell)
     C = pde.c_initial(mesh.node)
@@ -866,7 +871,8 @@ def solve_transport_characteristic_vem(mesh: MeshData, pde: ProblemData, darcy: 
         if getattr(pde, "source_is_zero", False):
             F = zero_load
         else:
-            F = assemble_scalar_load(mesh, lambda pts, tt=t_np1: pde.c_source(pts, tt))
+            c_interp = nodal_interpolator(mesh.node, C)
+            F = assemble_scalar_load(mesh, lambda pts, tt=t_np1, ci=c_interp: pde.c_source(pts, tt, ci(pts)))
         rhs = pde.phi * (scalar.M @ C_old) + dt * F
 
         C_new = np.zeros_like(C)
@@ -902,7 +908,7 @@ def save_summary_csv(output_dir: str, trans: Dict[str, object]) -> str:
 
 
 def run_experiment(n: int = 64,
-                   T_end: float = 0.8,
+                   T_end: float = 1,
                    every_vis: int = 10,
                    output_dir: str = "outputs_channel_mvem",
                    inflow_flux: float = 1.0,
@@ -952,5 +958,4 @@ def run_experiment(n: int = 64,
 
 if __name__ == "__main__":
     # Change these parameters as needed.  n=32 is faster for debugging;
-    # n=64 gives a clearer channel-following plume.
-    run_experiment(n=64, T_end=0.8, every_vis=10)
+    run_experiment(n=32, T_end=5, every_vis=10)
