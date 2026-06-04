@@ -256,8 +256,8 @@ def channel_permeability_scalar(pts: Array) -> Array:
 
 
 def viscosity_from_concentration(c: Array,
-                                 mu_resident: float = 1.0,
-                                 mu_injected: float = 0.2) -> Array:
+                                 mu_resident: float = 0.9,
+                                 mu_injected: float = 1.2) -> Array:
     """Quarter-power mixing rule for a miscible two-fluid mixture.
 
     c=0 corresponds to the resident fluid and c=1 corresponds to the injected
