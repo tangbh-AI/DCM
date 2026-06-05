@@ -952,9 +952,9 @@ if __name__ == "__main__":
     # Change these parameters as needed.  n=32 is faster for debugging;
     # n=64 gives a clearer channel-following plume.
     run_experiment(
-    n=128,
+    n=100,
     T_end=5,
     every_vis=10,
-    inflow_flux=0.1,
-    d_m=1,
+    inflow_flux=0.05,
+    d_m=0.5,
 )
