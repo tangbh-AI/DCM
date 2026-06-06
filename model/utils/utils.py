@@ -5,15 +5,20 @@ Provides error metrics computation and result saving utilities.
 """
 
 import numpy as np
-import torch
 import os
 import json
 from typing import Dict, Any, Optional, Union
 
+try:
+    import torch
+    _HAS_TORCH = True
+except ImportError:
+    _HAS_TORCH = False
+
 
 def compute_error_metrics(
-    c_pred: Union[np.ndarray, torch.Tensor],
-    c_exact: Union[np.ndarray, torch.Tensor],
+    c_pred: Union[np.ndarray, "torch.Tensor"],
+    c_exact: Union[np.ndarray, "torch.Tensor"],
 ) -> Dict[str, float]:
     """
     Compute error metrics between predicted and exact solutions.
@@ -25,9 +30,9 @@ def compute_error_metrics(
     Returns:
         Dictionary with L2_Error, L_Inf_Error, Relative_L2_Error, MSE, MAE
     """
-    if torch.is_tensor(c_pred):
+    if _HAS_TORCH and torch.is_tensor(c_pred):
         c_pred = c_pred.detach().cpu().numpy()
-    if torch.is_tensor(c_exact):
+    if _HAS_TORCH and torch.is_tensor(c_exact):
         c_exact = c_exact.detach().cpu().numpy()
 
     c_pred = np.asarray(c_pred, dtype=np.float64)
@@ -66,7 +71,7 @@ def save_results(
     for key, value in results.items():
         if isinstance(value, np.ndarray):
             serializable[key] = value.tolist()
-        elif torch.is_tensor(value):
+        elif _HAS_TORCH and torch.is_tensor(value):
             serializable[key] = value.detach().cpu().numpy().tolist()
         elif isinstance(value, dict):
             serializable[key] = {
@@ -105,7 +110,7 @@ def print_error_report(
     print("=" * 70)
 
 
-def get_device(device_str: Optional[str] = None) -> torch.device:
+def get_device(device_str: Optional[str] = None):
     """
     Get torch device.
 
@@ -113,8 +118,12 @@ def get_device(device_str: Optional[str] = None) -> torch.device:
         device_str: Device string ('cuda', 'cpu', or None for auto-detect)
 
     Returns:
-        torch.device
+        torch.device or str ('cpu')
     """
+    if not _HAS_TORCH:
+        if device_str is not None:
+            return device_str
+        return "cpu"
     if device_str is not None:
         return torch.device(device_str)
     return torch.device('cuda' if torch.cuda.is_available() else 'cpu')

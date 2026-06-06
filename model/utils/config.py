@@ -4,9 +4,14 @@ Configuration management for DCM.
 This module provides configuration classes for managing simulation parameters.
 """
 
-import torch
 from typing import Optional, Dict, Any
 import dataclasses
+
+try:
+    import torch
+    _HAS_TORCH = True
+except ImportError:
+    _HAS_TORCH = False
 
 
 @dataclasses.dataclass
@@ -58,7 +63,10 @@ class Config:
     def __post_init__(self):
         """Set up device after initialization."""
         if self.device is None:
-            self.device = "cuda" if torch.cuda.is_available() else "cpu"
+            if _HAS_TORCH:
+                self.device = "cuda" if torch.cuda.is_available() else "cpu"
+            else:
+                self.device = "cpu"
 
     @property
     def dx(self) -> float:
@@ -200,6 +208,8 @@ class NeuralNetworkConfig:
 
     def get_activation_function(self):
         """Get activation function."""
+        if not _HAS_TORCH:
+            raise ImportError("PyTorch is required for activation functions.")
         if self.activation == "tanh":
             return torch.tanh
         elif self.activation == "relu":

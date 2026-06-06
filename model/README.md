@@ -4,16 +4,27 @@ A modular Python library for solving advection-diffusion and Darcy flow problems
 
 ## Installation
 
-The library requires the following dependencies:
+Core dependencies:
 
 ```bash
 pip install torch numpy scipy matplotlib
 ```
 
-For VEM support, additionally install FEALPy:
+For the legacy FEALPy-based VEM solvers (optional), additionally install FEALPy:
 
 ```bash
 pip install fealpy
+```
+
+Pure-Python VEM solvers (`mvem_solver`, `vem_concentration`) require only numpy + scipy — **no FEALPy needed**.
+
+### Conda virtual environment
+
+```bash
+conda create -n fealpy python=3.10
+conda activate fealpy
+pip install torch numpy scipy matplotlib
+pip install fealpy    # optional, for legacy VEM solvers
 ```
 
 Place the `model/` directory in your project and import directly:
@@ -28,34 +39,44 @@ from model import *
 
 ```
 model/
-├── __init__.py              # Main package entry point
-├── README.md                # This documentation
-├── grid/                    # Grid generation
+├── __init__.py                  # Main package entry point
+├── README.md                    # This documentation
+├── grid/                        # Grid generation
 │   ├── __init__.py
-│   └── grid_generator.py    # GridGenerator class
-├── neural_network/          # Neural network architectures
+│   └── grid_generator.py        # GridGenerator (quad + triangular)
+├── neural_network/              # Neural network architectures
 │   ├── __init__.py
-│   ├── field_net.py         # FieldNet (scalar field approximation)
-│   ├── nsl_net.py           # NSLNet, MultiScaleNSLNet
-│   ├── pressure_pinn.py     # PressurePINN, ScaledPressurePINN
-│   ├── multi_scale_pinn.py  # MultiScalePINN, SubNet, ScalePINNWrapper
-│   ├── ncm_net.py           # NCMNet, FourierFeatureEncoder
-│   └── transformer_net.py   # Transformer flow/concentration networks
-├── fem/                     # Finite element & hybrid solvers
+│   ├── field_net.py             # FieldNet (scalar field approximation)
+│   ├── nsl_net.py               # NSLNet, MultiScaleNSLNet
+│   ├── pressure_pinn.py         # PressurePINN, ScaledPressurePINN
+│   ├── multi_scale_pinn.py      # MultiScalePINN, SubNet, ScalePINNWrapper
+│   ├── ncm_net.py               # NCMNet, FourierFeatureEncoder
+│   └── transformer_net.py       # Transformer flow/concentration networks
+├── fem/                         # Finite element & hybrid solvers
 │   ├── __init__.py
-│   ├── fem_solver.py        # FEMSolver (diffusion)
-│   ├── fem_matrices.py      # FEMMatrixAssembler
-│   ├── hybrid_solver.py     # HybridSolver (NCM + FEM)
-│   └── darcy_solver.py      # DarcyFDMFlowSolver (FDM)
-├── utils/                   # Utilities
+│   ├── fem_solver.py            # FEMSolver (diffusion)
+│   ├── fem_matrices.py          # FEMMatrixAssembler
+│   ├── hybrid_solver.py         # HybridSolver (NCM + FEM)
+│   ├── darcy_solver.py          # DarcyFDMFlowSolver (FDM)
+│   ├── vem_core.py              # Core VEM utilities (quadrature, mesh, geometry)
+│   ├── mvem_solver.py           # Pure-Python mVEM Darcy solver
+│   ├── vem_concentration.py     # Scalar VEM concentration solver
+│   └── vem_solver.py            # Legacy FEALPy VEM (optional)
+├── utils/                       # Utilities
 │   ├── __init__.py
-│   ├── config.py            # Config, SimulationConfig, etc.
-│   ├── adaptive_sampler.py  # AdaptiveSampler, MultiScaleSampler
-│   └── utils.py             # Error metrics, device helpers
-└── visualization/           # Plotting & animation
+│   ├── config.py                # Config, SimulationConfig, etc.
+│   ├── adaptive_sampler.py      # AdaptiveSampler, MultiScaleSampler
+│   └── utils.py                 # Error metrics, device helpers
+├── visualization/               # Plotting & animation
+│   ├── __init__.py
+│   ├── plot_utils.py            # 2D/3D plots, error analysis
+│   └── animation.py             # Time evolution animations
+└── examples/                    # Runnable example scripts
     ├── __init__.py
-    ├── plot_utils.py        # 2D/3D plots, error analysis
-    └── animation.py         # Time evolution animations
+    ├── example_darcy_mvem.py        # mVEM Darcy demo
+    ├── example_transport.py         # Transport demo
+    ├── example_convergence.py       # Convergence test
+    └── example_triangular_mesh.py   # Triangular mesh demo
 ```
 
 ## Quick Start
@@ -74,6 +95,10 @@ boundary = grid.get_boundary_points()
 
 # Refine grid
 fine_grid = grid.refine_grid(refinement_factor=2)
+
+# Generate triangular mesh (quad → 2 triangles per cell)
+tri_nodes, tri_elements = grid.generate_triangle_mesh()
+# Numbering rule: left-to-right, top-to-bottom, right triangle first
 ```
 
 ### 2. Configuration
@@ -99,15 +124,12 @@ cfg.validate()
 ```python
 from model.neural_network import MultiScalePINN, ScalePINNWrapper
 
-# Create the network
 pinn = MultiScalePINN(
     scales=(1.0, 2.0, 10.0, 20.0),
     sub_hidden=32,
     combiner_hidden=128,
     n_outputs=3,  # u, v, p
 )
-
-# Optional: wrap with Scale-PINN sequential correction
 wrapper = ScalePINNWrapper(pinn, tau=1.0)
 ```
 
@@ -123,13 +145,10 @@ net_c = NCMNet(hidden_size=128, depth=4, use_softplus_output=True)
 
 ```python
 from model.neural_network import (
-    TransformerFlowNet,
-    TransformerConcentrationNet,
-    create_flow_net,
-    create_concentration_net,
+    TransformerFlowNet, TransformerConcentrationNet,
+    create_flow_net, create_concentration_net,
 )
 
-# Factory functions with automatic architecture selection
 flow_net = create_flow_net(use_transformer=False, mlp_scales=(1.0, 2.0, 10.0, 20.0))
 conc_net = create_concentration_net(use_transformer=False)
 ```
@@ -145,10 +164,7 @@ from model.grid import GridGenerator
 grid = GridGenerator(L=2.0, nx=128, ny=128)
 fem = FEMSolver(grid, diffusion_coeff=0.005)
 
-# Solve one time step
 c_new = fem.solve_step(rhs_vector, dt=0.002)
-
-# Get system matrices
 M, K = fem.get_matrices()
 ```
 
@@ -161,8 +177,53 @@ darcy = DarcyFDMFlowSolver(L=2.0, N=128, kappa_x=1.0, kappa_y=10000.0, mu=1.0)
 p_grid, u_grid, v_grid = darcy.solve(
     p_exact_fn=lambda x, y: np.sin(np.pi*x) * np.sin(np.pi*y),
     rhs_fn=lambda x, y: source_term(x, y),
-    f_u_fn=lambda x, y: f_x(x, y),
-    f_v_fn=lambda x, y: f_y(x, y),
+)
+```
+
+**mVEM Darcy Solver (pure Python, no FEALPy)**:
+
+```python
+from model.fem import (
+    make_quad_mesh, build_mesh_data,
+    ProblemData, solve_darcy_mixed_vem,
+    projected_velocity_at_cell_centers,
+)
+
+# Build mesh
+node, elem = make_quad_mesh(nx=32, ny=32, L=1.0)
+mesh = build_mesh_data(node, elem)
+
+# Define problem
+pde = ProblemData(
+    K_fun=K_fun,
+    K_inv_fun=K_inv_fun,
+    div_u=div_u_func,
+    g_f=g_f_func,
+    boundary_flux=boundary_flux_func,
+    c_initial=c0_func,
+    c_inlet=inlet_func,
+    c_source=source_func,
+)
+
+# Solve
+result = solve_darcy_mixed_vem(mesh, pde)
+u_centroid = projected_velocity_at_cell_centers(result)
+```
+
+**VEM Concentration Solver (pure Python, no FEALPy)**:
+
+```python
+from model.fem import (
+    assemble_scalar_vem,
+    solve_transport_characteristic_vem,
+)
+
+# Assemble VEM matrices
+scalar_vem = assemble_scalar_vem(mesh, diffusion=2e-4)
+
+# Solve transport with characteristic tracing
+trans = solve_transport_characteristic_vem(
+    mesh, pde, darcy_result, T_end=0.8, dt_cfl=0.4,
 )
 ```
 
@@ -176,30 +237,19 @@ import torch
 cfg = Config(L=2.0, nx=128, ny=128, D=0.005, dt=0.002, t_final=1.0)
 solver = HybridSolver(config=cfg)
 
-# Set velocity field (from Darcy solver)
 velocity = torch.tensor(np.stack([u_grid.ravel(), v_grid.ravel()], axis=1))
 solver.set_velocity_field(velocity)
 
-# Pretrain initial condition
 solver.pretrain_initial_condition(
     c0_fn=lambda x, y: np.exp(0) * np.cos(np.pi*x/2) * np.cos(np.pi*y/2) + 2.0,
     epochs_init=10000,
 )
 
-# Time stepping loop
-import numpy as np
 c_grid = solver.predict_grid()
-
 for step in range(cfg.num_steps):
     t = (step + 1) * cfg.dt
-
-    # Advection (NCM)
     solver.step_advection_ncm(c_grid, epochs_adv=2000)
-
-    # Diffusion (FEM)
     c_grid = solver.step_diffusion_fem()
-
-    # Synchronize network
     solver.step_sync(c_grid, epochs_sync=100)
 ```
 
@@ -212,19 +262,15 @@ from model.visualization import (
 )
 import numpy as np
 
-# Compare exact vs predicted
 error = np.abs(c_pred - c_exact)
 plot_results(X, Y, c_exact, c_pred, error)
 
-# Error analysis
 metrics = {'L2_Error': 0.01, 'L_Inf_Error': 0.05, 'Relative_L2_Error': 0.02}
 plot_error_analysis(X, Y, c_exact, c_pred, metrics)
 
-# Velocity field
 plot_velocity_field(X, Y, u_grid, v_grid, step_size=4)
 
-# Animation of time-dependent solution
-time_series = [c0, c1, c2, ..., cN]  # list of solution arrays
+time_series = [c0, c1, c2, ..., cN]
 anim = create_animation(X, Y, time_series, dt=0.01, save_path='animation.gif')
 ```
 
@@ -240,7 +286,6 @@ sampler = AdaptiveSampler(
     weight_threshold=0.75,
 )
 
-# Weight function (e.g., gradient-based)
 def weight_fn(pts):
     x, y = pts[:, 0], pts[:, 1]
     grad_norm = compute_gradient_norm(x, y)
@@ -255,15 +300,23 @@ points = sampler.generate_points(Nc=5000, f=weight_fn)
 from model.utils import compute_error_metrics, save_results, print_error_report
 
 metrics = compute_error_metrics(c_pred, c_exact)
-# Returns: {'L2_Error': ..., 'L_Inf_Error': ..., 'Relative_L2_Error': ..., 'MSE': ..., 'MAE': ...}
-
 print_error_report(
     pressure_error=0.001,
     velocity_error=0.005,
     concentration_error=0.02,
 )
-
 save_results({'metrics': metrics, 'solution': c_pred}, output_dir='./outputs')
+```
+
+## Examples
+
+Runnable example scripts are in `model/examples/`. Run them with:
+
+```bash
+python -m model.examples.example_darcy_mvem       # Darcy mVEM demo
+python -m model.examples.example_transport         # Transport demo
+python -m model.examples.example_convergence       # Convergence test
+python -m model.examples.example_triangular_mesh   # Triangular mesh demo
 ```
 
 ## Complete Example
@@ -294,9 +347,28 @@ The DCM combines operator splitting with neural networks:
 
 Uses multiple sub-networks operating at different frequency scales (k = 1, 2, 5, 10, 20) to capture both smooth and oscillatory components of PDE solutions. The Scale-PINN variant adds sequential correction terms for improved convergence.
 
+### Mixed VEM (mVEM)
+
+The lowest-order mixed Virtual Element Method discretises the Darcy system on arbitrary polygonal meshes. Velocity is approximated with edge-based DOFs (two moments per edge + one cell DOF for the constant mode), and pressure is piecewise constant. The method is inf-sup stable and works with general polygon shapes.
+
+The local assembly uses:
+- A transition matrix D that maps the polynomial projection basis to the local VEM DOFs.
+- An elliptic projection Π₀ computed via the consistency term G = B @ D.
+- A stabilisation term proportional to ‖K⁻¹‖·(I − Π)ᵀ(I − Π).
+
+This implementation is pure NumPy/SciPy — no FEALPy dependency.
+
 ### Adaptive Sampling
 
 Algorithm 2 from the literature: samples points in three stages with decreasing sigma values, selecting points where the weight function exceeds a threshold. This concentrates training points in regions with high solution gradients.
+
+### Triangular Mesh
+
+The `GridGenerator` can split a structured quadrilateral mesh into triangles following the rule **"从左到右，从上到下，先右后上"** (left to right, top to bottom, right triangle first, then upper). Each quad cell `(i,j)` produces two triangles:
+- Triangle 1 (lower-right): `(i,j) → (i+1,j) → (i+1,j+1)`
+- Triangle 2 (upper-left): `(i,j) → (i+1,j+1) → (i,j+1)`
+
+Elements are ordered by iterating `i` left-to-right, `j` top-to-bottom, and within each cell the right triangle comes first.
 
 ## Extending the Library
 

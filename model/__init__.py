@@ -7,11 +7,12 @@ advection-diffusion and Darcy flow problems.
 
 Modules
 -------
-grid            - Grid generation utilities for 2D domains
+grid            - Grid generation utilities for 2D domains (quad + tri)
 neural_network  - Neural network architectures (PINN, NCM, Transformer)
 fem             - FEM/VEM solvers, matrix assembly, Darcy flow, hybrid methods
 visualization   - Plotting and animation utilities
 utils           - Configuration, adaptive sampling, error metrics
+examples        - Runnable example scripts
 """
 
 from .grid import GridGenerator
@@ -37,6 +38,29 @@ from .fem import (
     HybridSolver,
     DarcyFDMFlowSolver,
     solve_darcy_fdm,
+    # Pure-Python VEM (no FEALPy)
+    MeshData,
+    build_mesh_data,
+    make_quad_mesh,
+    tri_quad_rule_degree5,
+    polygon_area_centroid,
+    polygon_diameter,
+    integral_polygon,
+    ProblemData,
+    DarcyResult,
+    solve_darcy_mixed_vem,
+    projected_velocity_at_cell_centers,
+    cell_center_sampler,
+    departure_points_rk4,
+    channel_permeability_scalar,
+    ScalarVEM,
+    assemble_scalar_vem,
+    nodal_interpolator,
+    assemble_scalar_load,
+    solve_transport_characteristic_vem,
+    darcy_errors,
+    concentration_error,
+    # FEALPy VEM (optional)
     VEMDarcySolver,
     VEMDiffusionSolver,
     vem_grid_to_dof_values,
@@ -57,7 +81,7 @@ from .utils import (
     get_device,
 )
 
-__version__ = "0.2.0"
+__version__ = "0.3.0"
 __author__ = "DCM Development Team"
 
 __all__ = [
@@ -84,6 +108,31 @@ __all__ = [
     "HybridSolver",
     "DarcyFDMFlowSolver",
     "solve_darcy_fdm",
+    # Pure VEM core
+    "MeshData",
+    "build_mesh_data",
+    "make_quad_mesh",
+    "tri_quad_rule_degree5",
+    "polygon_area_centroid",
+    "polygon_diameter",
+    "integral_polygon",
+    # mVEM Darcy
+    "ProblemData",
+    "DarcyResult",
+    "solve_darcy_mixed_vem",
+    "projected_velocity_at_cell_centers",
+    "cell_center_sampler",
+    "departure_points_rk4",
+    "channel_permeability_scalar",
+    # Scalar VEM concentration
+    "ScalarVEM",
+    "assemble_scalar_vem",
+    "nodal_interpolator",
+    "assemble_scalar_load",
+    "solve_transport_characteristic_vem",
+    "darcy_errors",
+    "concentration_error",
+    # FEALPy VEM (optional)
     "VEMDarcySolver",
     "VEMDiffusionSolver",
     "vem_grid_to_dof_values",

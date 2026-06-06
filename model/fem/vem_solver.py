@@ -1,6 +1,11 @@
 """
 Virtual Element Method (VEM) solvers wrapping FEALPy.
 
+.. deprecated::
+    The FEALPy-based VEM solvers are now optional.  For pure-Python VEM
+    (no FEALPy), use :mod:`model.fem.mvem_solver` and
+    :mod:`model.fem.vem_concentration` instead.
+
 Provides clean interfaces for:
 - Darcy flow via coordinate-transformed VEM
 - Characteristic diffusion via VEM operator splitting
@@ -10,6 +15,7 @@ Usage:
 """
 
 import math
+import warnings
 import numpy as np
 from scipy.sparse import lil_matrix, csr_matrix
 from scipy.sparse.linalg import spsolve
@@ -29,6 +35,12 @@ try:
     _HAS_FEALPY = True
 except ImportError:
     _HAS_FEALPY = False
+    warnings.warn(
+        "FEALPy not installed. VEMDarcySolver and VEMDiffusionSolver "
+        "are unavailable. Use model.fem.mvem_solver and "
+        "model.fem.vem_concentration for pure-Python VEM instead.",
+        ImportWarning,
+    )
 
 
 # ── internal helpers ───────────────────────────────────────────
