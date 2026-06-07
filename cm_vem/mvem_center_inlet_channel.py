@@ -822,8 +822,10 @@ def solve_transport_characteristic_vem(mesh: MeshData, pde: ProblemData, darcy: 
     umax = max(float(np.max(speed)), 1e-14)
     dt0 = dt_cfl * h / umax
     # nsteps = max(1, int(math.ceil(T_end / dt0)))
-    nsteps = 1000
-    dt = T_end / nsteps
+    
+    # dt = T_end / nsteps
+    dt = 0.01
+    nsteps = T_end / dt
 
     vel = cell_center_sampler(mesh, u_cell)
     C = pde.c_initial(mesh.node)
@@ -846,7 +848,7 @@ def solve_transport_characteristic_vem(mesh: MeshData, pde: ProblemData, darcy: 
 
     zero_load = np.zeros(mesh.node.shape[0])
     mass_history: List[Tuple[float, float, float]] = []
-    for n in tqdm(range(1, nsteps + 1), desc="Transport time stepping"):
+    for n in tqdm(range(1, int(nsteps) + 1), desc="Transport time stepping"):
         t_np1 = n * dt
         dep = departure_points_rk4(mesh.node, vel, dt, pde.phi, L=pde.L)
         C_old = nodal_interpolator(mesh.node, C)(dep)
@@ -893,9 +895,9 @@ def run_experiment(n: int = 64,
                    every_vis: int = 10,
                    output_dir: str = "outputs_center_inlet_channel",
                    inflow_flux: float = 1.0,
-                   d_m: float = 5e-5,
-                   inlet_width: float = 0.045,
-                   flux_width: float = 0.085,
+                   d_m: float = 1e-4,
+                   inlet_width: float = 0.35,
+                   flux_width: float = 0.075,
                    dt_cfl: float = 0.4):
     """Run one heterogeneous-permeability tracer experiment.
 
@@ -953,5 +955,6 @@ if __name__ == "__main__":
     n=100,
     T_end=5,
     every_vis=10,
-    inflow_flux=0.1
+    inflow_flux=0.05,
+    d_m=0.5,
 )
