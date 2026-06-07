@@ -628,3 +628,643 @@ def channel_permeability_scalar(pts: Array) -> Array:
     centerline = 0.5 + 0.1 * np.sin(10.0 * x)
     k = np.exp(-((y - centerline) / 0.1) ** 2)
     return np.maximum(k, 0.01)
+
+
+# ============================================================================
+# 3D extensions: mixed VEM Darcy solver
+# ============================================================================
+
+
+@dataclass
+class DarcyResult3D:
+    """Solution of the 3D mixed VEM Darcy problem.
+
+    Attributes
+    ----------
+    uh : ndarray of shape (NNdofA,)
+        Velocity DOF vector (3*NFglobal).
+    ph : ndarray of shape (NT,)
+        Piecewise-constant pressure (one value per element).
+    info : dict
+        Solver internals.
+    """
+    uh: Array
+    ph: Array
+    info: Dict[str, object]
+
+
+# ---------------------------------------------------------------------------
+# 3D velocity basis
+# ---------------------------------------------------------------------------
+
+def mh_eval_factory_3d(
+    K: Array, xK: float, yK: float, zK: float, hK: float
+) -> Callable[[Array], Array]:
+    """
+    Factory for the 3D scaled velocity basis K·∇(h·m_α) on a cell.
+
+    Monomials (9): x̂, ŷ, ẑ, x̂², x̂ŷ, x̂ẑ, ŷ², ŷẑ, ẑ²
+    where x̂ = (x-xK)/hK, etc.
+
+    Returns mh(points) → (n, 9, 3).
+    """
+    def mh(points: Array) -> Array:
+        pts = np.atleast_2d(points)
+        n = pts.shape[0]
+        xh = (pts[:, 0] - xK) / hK
+        yh = (pts[:, 1] - yK) / hK
+        zh = (pts[:, 2] - zK) / hK
+
+        # Compute K @ grad(m_α) for each monomial
+        # grad(x̂) = (1/hK, 0, 0) → K @ (1,0,0)
+        # grad(ŷ) = (0, 1/hK, 0) → K @ (0,1,0)
+        # etc. (the 1/hK factor cancels with hK in h·m_α)
+        # Actually m̂_α = K @ ∇(hK·m_α) where m_α is scaled monomial
+        # ∇(hK·x̂) = ∇(x-xK) = (1,0,0)
+        # ∇(hK·ŷ) = (0,1,0)
+        # ∇(hK·ẑ) = (0,0,1)
+        # ∇(hK·x̂²) = ∇((x-xK)²/hK) = (2(x-xK)/hK, 0, 0) = (2x̂, 0, 0)
+        # ∇(hK·x̂ŷ) = ((y-yK)/hK, (x-xK)/hK, 0) = (ŷ, x̂, 0)
+        # ∇(hK·x̂ẑ) = ((z-zK)/hK, 0, (x-xK)/hK) = (ẑ, 0, x̂)
+        # ∇(hK·ŷ²) = (0, 2ŷ, 0)
+        # ∇(hK·ŷẑ) = (0, (z-zK)/hK, (y-yK)/hK) = (0, ẑ, ŷ)
+        # ∇(hK·ẑ²) = (0, 0, 2ẑ)
+
+        out = np.zeros((n, 9, 3), dtype=float)
+
+        # m0: ∇(h·x̂) = (1, 0, 0)
+        out[:, 0, 0] = K[0, 0]; out[:, 0, 1] = K[1, 0]; out[:, 0, 2] = K[2, 0]
+        # m1: ∇(h·ŷ) = (0, 1, 0)
+        out[:, 1, 0] = K[0, 1]; out[:, 1, 1] = K[1, 1]; out[:, 1, 2] = K[2, 1]
+        # m2: ∇(h·ẑ) = (0, 0, 1)
+        out[:, 2, 0] = K[0, 2]; out[:, 2, 1] = K[1, 2]; out[:, 2, 2] = K[2, 2]
+        # m3: ∇(h·x̂²) = (2x̂, 0, 0)
+        out[:, 3, 0] = 2.0 * xh * K[0, 0]
+        out[:, 3, 1] = 2.0 * xh * K[1, 0]
+        out[:, 3, 2] = 2.0 * xh * K[2, 0]
+        # m4: ∇(h·x̂ŷ) = (ŷ, x̂, 0)
+        out[:, 4, 0] = yh * K[0, 0] + xh * K[0, 1]
+        out[:, 4, 1] = yh * K[1, 0] + xh * K[1, 1]
+        out[:, 4, 2] = yh * K[2, 0] + xh * K[2, 1]
+        # m5: ∇(h·x̂ẑ) = (ẑ, 0, x̂)
+        out[:, 5, 0] = zh * K[0, 0] + xh * K[0, 2]
+        out[:, 5, 1] = zh * K[1, 0] + xh * K[1, 2]
+        out[:, 5, 2] = zh * K[2, 0] + xh * K[2, 2]
+        # m6: ∇(h·ŷ²) = (0, 2ŷ, 0)
+        out[:, 6, 0] = 2.0 * yh * K[0, 1]
+        out[:, 6, 1] = 2.0 * yh * K[1, 1]
+        out[:, 6, 2] = 2.0 * yh * K[2, 1]
+        # m7: ∇(h·ŷẑ) = (0, ẑ, ŷ)
+        out[:, 7, 0] = zh * K[0, 1] + yh * K[0, 2]
+        out[:, 7, 1] = zh * K[1, 1] + yh * K[1, 2]
+        out[:, 7, 2] = zh * K[2, 1] + yh * K[2, 2]
+        # m8: ∇(h·ẑ²) = (0, 0, 2ẑ)
+        out[:, 8, 0] = 2.0 * zh * K[0, 2]
+        out[:, 8, 1] = 2.0 * zh * K[1, 2]
+        out[:, 8, 2] = 2.0 * zh * K[2, 2]
+
+        return out
+    return mh
+
+
+def scaled_m_eval_3d(
+    points: Array, xK: float, yK: float, zK: float, hK: float
+) -> Array:
+    """
+    Evaluate 9 scaled monomials in 3D on a cell.
+
+    m = [x̂, ŷ, ẑ, x̂², x̂ŷ, x̂ẑ, ŷ², ŷẑ, ẑ²]
+
+    Returns (n, 9).
+    """
+    pts = np.atleast_2d(points)
+    xh = (pts[:, 0] - xK) / hK
+    yh = (pts[:, 1] - yK) / hK
+    zh = (pts[:, 2] - zK) / hK
+    return np.column_stack([
+        xh, yh, zh,
+        xh * xh, xh * yh, xh * zh,
+        yh * yh, yh * zh,
+        zh * zh,
+    ])
+
+
+# ---------------------------------------------------------------------------
+# 3D Darcy mVEM solver
+# ---------------------------------------------------------------------------
+
+def solve_darcy_mixed_vem_3d(
+    mesh,   # MeshData3D
+    pde,    # ProblemData (3D version)
+    verbose: bool = True,
+) -> DarcyResult3D:
+    """
+    Solve 3D Darcy flow using lowest-order mixed VEM.
+
+    Parameters
+    ----------
+    mesh : MeshData3D
+    pde : ProblemData
+        3D problem specification with K_fun → (n,3,3) etc.
+    verbose : bool
+
+    Returns
+    -------
+    DarcyResult3D
+    """
+    from .vem_core import (
+        integral_face, integral_polyhedron, face_local_coords,
+        tri_quad_rule_degree5, cross3d,
+    )
+
+    node, elem = mesh.node, mesh.elem
+    NT, NF = len(elem), len(mesh.face)
+    NNdofA = 3 * NF
+    NNdofB = NT
+    NNdof = NNdofA + NNdofB
+
+    bd_set = set(mesh.bd_face_idx.tolist())
+
+    # Element-wise signs: determine if global face normal points outward
+    sgn_base: List[Array] = []
+    for iel in range(NT):
+        ecent = mesh.centroid[iel]
+        face_ids = mesh.elem2face[iel]
+        NdofA_local = 3 * len(face_ids)
+        sgnelem = np.ones(NdofA_local)
+        for j, fid in enumerate(face_ids):
+            fcent = mesh.face_centroid[fid]
+            nrm = mesh.face_normal[fid]
+            outward = fcent - ecent
+            sign = 1.0 if np.dot(outward, nrm) >= 0 else -1.0
+            if fid in bd_set:
+                sign = 1.0
+            sgnelem[3 * j] = sign
+            sgnelem[3 * j + 1] = sign
+            sgnelem[3 * j + 2] = sign
+        sgn_base.append(sgnelem)
+
+    # Sparse matrix builders
+    iiA: List[int] = []
+    jjA: List[int] = []
+    ssA: List[float] = []
+    iiB: List[int] = []
+    jjB: List[int] = []
+    ssB: List[float] = []
+    rhs_u = np.zeros(NNdofA)
+    rhs_p = np.zeros(NNdofB)
+    Ph: List[Array] = []
+    elem2dof: List[Array] = []
+    local_meta: List[Dict[str, object]] = []
+
+    iterator = enumerate(elem)
+    if verbose:
+        try:
+            from tqdm.auto import tqdm as _tqdm
+            iterator = _tqdm(iterator, total=NT, desc="Assembling Darcy mVEM 3D")
+        except ImportError:
+            pass
+
+    for iel, ids in iterator:
+        ids = list(ids)
+        face_ids = mesh.elem2face[iel]
+        NF_loc = len(face_ids)
+        NdofA_local = 3 * NF_loc
+        verts = node[ids]
+        xK, yK, zK = mesh.centroid[iel]
+        hK = mesh.diameter[iel]
+        volK = mesh.volume[iel]
+
+        K_full = np.asarray(pde.K_fun(mesh.centroid[iel].reshape(1, 3))[0], dtype=float)
+        K_inv = np.asarray(pde.K_inv_fun(mesh.centroid[iel].reshape(1, 3))[0], dtype=float)
+        mh_fun = mh_eval_factory_3d(K_full, xK, yK, zK, hK)
+
+        # --- Transition matrix D: (NdofA_local, 9) ---
+        D = np.zeros((NdofA_local, 9))
+        # Face geometry for ξ, η computation
+        face_xi_eta_norms: List[Tuple[float, float]] = []
+        face_outward_normals: List[Array] = []
+
+        for j, fid in enumerate(face_ids):
+            fverts = mesh.faces_of_elem[iel][j]
+            fnrm_global = mesh.face_normal[fid]
+            fcent = mesh.face_centroid[fid]
+            farea = mesh.face_area[fid]
+            hf = mesh.face_diameter[fid]
+            t1 = mesh.face_tangents[fid, 0]
+            t2 = mesh.face_tangents[fid, 1]
+            # Use LOCAL outward normal for this element, not global normal
+            ecent = mesh.centroid[iel]
+            outward_vec = fcent - ecent
+            if np.dot(fnrm_global, outward_vec) >= 0:
+                fnrm = fnrm_global
+            else:
+                fnrm = -fnrm_global
+            face_outward_normals.append(fnrm)
+
+            # Face quadrature
+            bary_f, w_f = tri_quad_rule_degree5()
+            face_vals = np.zeros((3, 9))  # 3 DOFs × 9 basis
+            xi2_sum = 0.0
+            eta2_sum = 0.0
+
+            fv = np.asarray(fverts, dtype=float)
+            nfv = len(fv)
+            for ti in range(nfv):
+                a = fcent
+                b = fv[ti]
+                d = fv[(ti + 1) % nfv]
+                v1 = b - a
+                v2 = d - a
+                detJ = float(np.linalg.norm(cross3d(v1, v2)))
+                if detJ < 1e-16:
+                    continue
+                pts = (bary_f[:, [0]] * a.reshape(1, 3)
+                       + bary_f[:, [1]] * b.reshape(1, 3)
+                       + bary_f[:, [2]] * d.reshape(1, 3))
+                xi_pts, eta_pts = face_local_coords(pts, fcent, t1, t2, hf)
+                mhv = mh_fun(pts)  # (nq, 9, 3)
+                mh_dot_n = np.einsum("qia,a->qi", mhv, fnrm)
+
+                for q in range(len(w_f)):
+                    wq = detJ * w_f[q]
+                    face_vals[0, :] += wq * mh_dot_n[q, :]
+                    face_vals[1, :] += wq * mh_dot_n[q, :] * xi_pts[q]
+                    face_vals[2, :] += wq * mh_dot_n[q, :] * eta_pts[q]
+                    xi2_sum += wq * xi_pts[q] * xi_pts[q]
+                    eta2_sum += wq * eta_pts[q] * eta_pts[q]
+
+            D[3 * j, :] = face_vals[0, :]
+            D[3 * j + 1, :] = face_vals[1, :]
+            D[3 * j + 2, :] = face_vals[2, :]
+            face_xi_eta_norms.append((xi2_sum, eta2_sum))
+
+        # --- I1 matrix (volume integral contribution): (9, NdofA_local) ---
+        ci = np.zeros(NdofA_local)
+        ci[0:NF_loc] = 1.0 / volK
+        Intm = integral_polyhedron(
+            lambda pts: scaled_m_eval_3d(pts, xK, yK, zK, hK),
+            verts,
+            mesh.faces_of_elem[iel],
+        )  # (9,) or scalar
+        Intm_arr = np.atleast_1d(np.asarray(Intm, dtype=float))
+        I1 = np.outer(Intm_arr, ci)  # (9, NdofA_local)
+
+        # --- I2 matrix (face boundary integral): (9, NdofA_local) ---
+        I2 = np.zeros((9, NdofA_local))
+        for j, fid in enumerate(face_ids):
+            fverts = mesh.faces_of_elem[iel][j]
+            fnrm = mesh.face_normal[fid]
+            fcent = mesh.face_centroid[fid]
+            farea = mesh.face_area[fid]
+            hf = mesh.face_diameter[fid]
+            t1 = mesh.face_tangents[fid, 0]
+            t2 = mesh.face_tangents[fid, 1]
+            xi2_sum, eta2_sum = face_xi_eta_norms[j]
+
+            bary_f, w_f = tri_quad_rule_degree5()
+            fv = np.asarray(fverts, dtype=float)
+            nfv = len(fv)
+
+            i2_face = np.zeros((9, 3))  # 9 monomials × 3 DOFs per face
+            for ti in range(nfv):
+                a = fcent
+                b = fv[ti]
+                d = fv[(ti + 1) % nfv]
+                v1 = b - a
+                v2 = d - a
+                detJ = float(np.linalg.norm(cross3d(v1, v2)))
+                if detJ < 1e-16:
+                    continue
+                pts = (bary_f[:, [0]] * a.reshape(1, 3)
+                       + bary_f[:, [1]] * b.reshape(1, 3)
+                       + bary_f[:, [2]] * d.reshape(1, 3))
+                xi_pts, eta_pts = face_local_coords(pts, fcent, t1, t2, hf)
+                sm = scaled_m_eval_3d(pts, xK, yK, zK, hK)  # (nq, 9)
+
+                for q in range(len(w_f)):
+                    wq = detJ * w_f[q]
+                    mq = sm[q, :]  # (9,)
+                    i2_face[:, 0] += wq * mq / max(farea, 1e-16)
+                    i2_face[:, 1] += wq * mq * xi_pts[q] / max(xi2_sum, 1e-16)
+                    i2_face[:, 2] += wq * mq * eta_pts[q] / max(eta2_sum, 1e-16)
+
+            for d in range(3):
+                I2[:, 3 * j + d] = i2_face[:, d]
+
+        # --- Projection ---
+        Bs = hK * (-I1 + I2)
+        Gs = Bs @ D
+        try:
+            Pis = np.linalg.solve(Gs, Bs)
+        except np.linalg.LinAlgError:
+            Pis = np.linalg.pinv(Gs) @ Bs
+        Pi = D @ Pis
+        I_eye = np.eye(NdofA_local)
+
+        AK = Pis.T @ Gs @ Pis + np.linalg.norm(K_inv, ord="fro") * (
+            (I_eye - Pi).T @ (I_eye - Pi)
+        )
+        sgnelem = sgn_base[iel]
+        AK *= np.outer(sgnelem, sgnelem)
+
+        # B matrix (divergence)
+        BK = np.zeros(NdofA_local)
+        BK[0:NF_loc] = 1.0
+        BK *= sgnelem
+
+        # Momentum RHS: (g_f, v)
+        def gf_dot_mh_3d(pts: Array) -> Array:
+            gf = pde.g_f(pts)  # (n, 3)
+            mhv = mh_fun(pts)  # (n, 9, 3)
+            return np.einsum("ni,nai->na", gf, mhv)  # (n, 9)
+
+        gf_mh = np.asarray(
+            integral_polyhedron(gf_dot_mh_3d, verts, mesh.faces_of_elem[iel]),
+            dtype=float,
+        ).reshape(9)
+        gK = Pis.T @ gf_mh
+        gK *= sgnelem
+
+        # Continuity RHS: (f, q)
+        def div_u_fun(pts: Array) -> Array:
+            return pde.div_u(pts)
+        fK = float(integral_polyhedron(div_u_fun, verts, mesh.faces_of_elem[iel]))
+
+        # Global DOF indices
+        indexDofA = np.array(
+            [int(f) for f in face_ids]
+            + [int(f) + NF for f in face_ids]
+            + [int(f) + 2 * NF for f in face_ids],
+            dtype=int,
+        )
+        indexDofB = iel
+
+        for a_loc, a_glob in enumerate(indexDofA):
+            rhs_u[a_glob] += gK[a_loc]
+            iiB.append(a_glob)
+            jjB.append(indexDofB)
+            ssB.append(BK[a_loc])
+            for b_loc, b_glob in enumerate(indexDofA):
+                iiA.append(a_glob)
+                jjA.append(b_glob)
+                ssA.append(AK[a_loc, b_loc])
+        rhs_p[indexDofB] += fK
+
+        sgnPis = Pis * sgnelem.reshape(1, -1)
+        Ph.append(sgnPis)
+        elem2dof.append(indexDofA)
+        local_meta.append({
+            "D": D,
+            "Pis": sgnPis,
+            "centroid": mesh.centroid[iel],
+            "diameter": hK,
+            "K": K_full,
+            "verts": verts,
+            "faces_of_elem": mesh.faces_of_elem[iel],
+        })
+
+    # --- Global assembly ---
+    A = coo_matrix((ssA, (iiA, jjA)), shape=(NNdofA, NNdofA)).tocsr()
+    B_mat = coo_matrix((ssB, (iiB, jjB)), shape=(NNdofA, NNdofB)).tocsr()
+    d_vec = mesh.volume.reshape(-1, 1)
+    zeroBB = csr_matrix((NNdofB, NNdofB))
+    zeroA1 = csr_matrix((NNdofA, 1))
+
+    system = bmat(
+        [
+            [A, B_mat, zeroA1],
+            [B_mat.T, zeroBB, csr_matrix(d_vec)],
+            [zeroA1.T, csr_matrix(d_vec.T), csr_matrix((1, 1))],
+        ],
+        format="csr",
+    )
+    ff = np.concatenate([rhs_u, rhs_p, np.array([0.0])])
+
+    # --- Boundary conditions ---
+    is_bd = np.zeros(NNdof + 1, dtype=bool)
+    is_bd[mesh.bd_face_idx] = True
+    is_bd[mesh.bd_face_idx + NF] = True
+    is_bd[mesh.bd_face_idx + 2 * NF] = True
+    sol = np.zeros(NNdof + 1)
+
+    boundary_vals = np.zeros(3 * NF)
+    seen_bd = set()
+    for iel in range(NT):
+        face_ids = mesh.elem2face[iel]
+        for j, fid in enumerate(face_ids):
+            if fid not in bd_set or fid in seen_bd:
+                continue
+            fverts = mesh.faces_of_elem[iel][j]
+            fcent = mesh.face_centroid[fid]
+            hf = mesh.face_diameter[fid]
+            t1 = mesh.face_tangents[fid, 0]
+            t2 = mesh.face_tangents[fid, 1]
+
+            bary_f, w_f = tri_quad_rule_degree5()
+            fv = np.asarray(fverts, dtype=float)
+            nfv = len(fv)
+            bv0 = 0.0; bv1 = 0.0; bv2 = 0.0
+            for ti in range(nfv):
+                a = fcent
+                b = fv[ti]
+                d = fv[(ti + 1) % nfv]
+                v1 = b - a; v2 = d - a
+                detJ = float(np.linalg.norm(cross3d(v1, v2)))
+                if detJ < 1e-16:
+                    continue
+                pts = (bary_f[:, [0]] * a.reshape(1, 3)
+                       + bary_f[:, [1]] * b.reshape(1, 3)
+                       + bary_f[:, [2]] * d.reshape(1, 3))
+                xi_pts, eta_pts = face_local_coords(pts, fcent, t1, t2, hf)
+                g_vals = pde.boundary_flux(pts)
+                for q in range(len(w_f)):
+                    wq = detJ * w_f[q]
+                    bv0 += wq * g_vals[q]
+                    bv1 += wq * g_vals[q] * xi_pts[q]
+                    bv2 += wq * g_vals[q] * eta_pts[q]
+            boundary_vals[fid] = bv0
+            boundary_vals[fid + NF] = bv1
+            boundary_vals[fid + 2 * NF] = bv2
+            seen_bd.add(fid)
+
+    sol[mesh.bd_face_idx] = boundary_vals[mesh.bd_face_idx]
+    sol[mesh.bd_face_idx + NF] = boundary_vals[mesh.bd_face_idx + NF]
+    sol[mesh.bd_face_idx + 2 * NF] = boundary_vals[mesh.bd_face_idx + 2 * NF]
+
+    ff2 = ff - system @ sol
+    free = ~is_bd
+    system_free = system[free][:, free]
+    N_free = system_free.shape[0]
+    print(f"  Darcy system: {N_free} free DOFs, solving ...")
+    try:
+        if N_free <= 50000:
+            sol[free] = spsolve(system_free, ff2[free])
+        else:
+            # Large system — use iterative solver
+            from scipy.sparse.linalg import cg, gmres, LinearOperator, spilu
+            from scipy.sparse import diags
+            # Simple diagonal preconditioner
+            diag = system_free.diagonal()
+            diag[diag == 0] = 1.0
+            M_inv = diags(1.0 / diag)
+            try:
+                sol[free], info = gmres(
+                    system_free, ff2[free], M=M_inv,
+                    atol=1e-10, rtol=1e-8, maxiter=2000,
+                    restart=100,
+                )
+                if info > 0:
+                    print(f"  GMRES converged in {info} iterations")
+                else:
+                    print(f"  GMRES did not converge (info={info}), trying CG on normal eq...")
+                    from scipy.sparse.linalg import lsqr
+                    sol[free] = lsqr(system_free, ff2[free], atol=1e-10, btol=1e-10)[0]
+            except Exception:
+                from scipy.sparse.linalg import lsqr
+                sol[free] = lsqr(system_free, ff2[free], atol=1e-10, btol=1e-10)[0]
+    except Exception:
+        from scipy.sparse.linalg import lsqr
+        sol[free] = lsqr(system_free, ff2[free])[0]
+
+    uh = sol[:NNdofA]
+    ph = -sol[NNdofA:NNdofA + NNdofB]
+    ph -= float(np.sum(ph * mesh.volume) / np.sum(mesh.volume))
+
+    info = {
+        "mesh": mesh,
+        "Ph": Ph,
+        "elem2dof": elem2dof,
+        "local_meta": local_meta,
+        "A": A,
+        "B": B_mat,
+        "system": system,
+        "rhs": ff,
+        "bd_dofs": np.where(is_bd)[0],
+    }
+    return DarcyResult3D(uh=uh, ph=ph, info=info)
+
+
+# ---------------------------------------------------------------------------
+# 3D velocity post-processing
+# ---------------------------------------------------------------------------
+
+def projected_velocity_at_cell_centers_3d(result: DarcyResult3D) -> Array:
+    """Recover projected mVEM velocity at element centroids (3D).
+
+    Returns (NT, 3).
+    """
+    mesh = result.info["mesh"]
+    vel = np.zeros((len(mesh.elem), 3))
+    for iel, meta in enumerate(result.info["local_meta"]):
+        xK, yK, zK = meta["centroid"]
+        hK = meta["diameter"]
+        K_full = meta["K"]
+        mh_fun = mh_eval_factory_3d(K_full, xK, yK, zK, hK)
+        coeff = result.info["Ph"][iel] @ result.uh[result.info["elem2dof"][iel]]
+        mhv = mh_fun(np.array([[xK, yK, zK]]))[0]
+        vel[iel, :] = coeff @ mhv
+    return vel
+
+
+# ---------------------------------------------------------------------------
+# 3D velocity sampling and characteristic tracing
+# ---------------------------------------------------------------------------
+
+def cell_center_sampler_3d(
+    mesh,   # MeshData3D
+    values: Array,
+) -> Callable[[Array], Array]:
+    """Build cell-centred velocity field interpolator for 3D.
+
+    Uses KDTree for efficient nearest-neighbour lookup on large meshes.
+    Returns (n, 3) → (n, 3).
+    """
+    centers = mesh.centroid
+    vals = np.asarray(values, dtype=float)
+    NT = len(centers)
+
+    # For large meshes, use KDTree (much faster than LinearNDInterpolator)
+    if NT > 10000:
+        try:
+            from scipy.spatial import cKDTree
+            tree = cKDTree(centers)
+            def sample(pts: Array) -> Array:
+                pts2 = np.atleast_2d(pts)
+                _, idx = tree.query(pts2, k=1, workers=-1)
+                return vals[idx]
+            return sample
+        except ImportError:
+            pass
+    elif NT >= 4:
+        try:
+            from scipy.interpolate import LinearNDInterpolator, NearestNDInterpolator
+            lin0 = LinearNDInterpolator(centers, vals[:, 0], fill_value=np.nan)
+            lin1 = LinearNDInterpolator(centers, vals[:, 1], fill_value=np.nan)
+            lin2 = LinearNDInterpolator(centers, vals[:, 2], fill_value=np.nan)
+            near0 = NearestNDInterpolator(centers, vals[:, 0])
+            near1 = NearestNDInterpolator(centers, vals[:, 1])
+            near2 = NearestNDInterpolator(centers, vals[:, 2])
+
+            def sample(pts: Array) -> Array:
+                pts2 = np.atleast_2d(pts)
+                u = np.asarray(lin0(pts2), dtype=float)
+                v = np.asarray(lin1(pts2), dtype=float)
+                w = np.asarray(lin2(pts2), dtype=float)
+                bad = ~np.isfinite(u)
+                if np.any(bad):
+                    u[bad] = near0(pts2[bad])
+                bad = ~np.isfinite(v)
+                if np.any(bad):
+                    v[bad] = near1(pts2[bad])
+                bad = ~np.isfinite(w)
+                if np.any(bad):
+                    w[bad] = near2(pts2[bad])
+                return np.column_stack([u, v, w])
+            return sample
+        except ImportError:
+            pass
+
+    # Fallback: brute-force nearest neighbor
+    def sample(pts: Array) -> Array:
+        pts2 = np.atleast_2d(pts)
+        d2 = ((pts2[:, None, :] - centers[None, :, :]) ** 2).sum(axis=2)
+        idx = np.argmin(d2, axis=1)
+        return vals[idx]
+    return sample
+
+
+def departure_points_rk4_3d(
+    points: Array,
+    velocity: Callable[[Array], Array],
+    dt: float,
+    phi: float = 1.0,
+    L: float = 1.0,
+) -> Array:
+    """Backward RK4 characteristic tracing in 3D.
+
+    Parameters
+    ----------
+    points : ndarray of shape (n, 3)
+    velocity : callable (n, 3) → (n, 3)
+    dt : float
+    phi : float
+    L : float
+
+    Returns
+    -------
+    dep : ndarray of shape (n, 3)
+    """
+    x0 = np.asarray(points, dtype=float)
+
+    def a(p: Array) -> Array:
+        return velocity(p) / phi
+
+    k1 = a(x0)
+    k2 = a(x0 - 0.5 * dt * k1)
+    k3 = a(x0 - 0.5 * dt * k2)
+    k4 = a(x0 - dt * k3)
+    dep = x0 - (dt / 6.0) * (k1 + 2 * k2 + 2 * k3 + k4)
+    for d in range(3):
+        dep[:, d] = np.clip(dep[:, d], 0.0, L)
+    return dep

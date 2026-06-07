@@ -405,3 +405,311 @@ def concentration_error(
     L2 = math.sqrt(max(float(err @ (scalar.M @ err)), 0.0))
     Linf = float(np.max(np.abs(err)))
     return {"C_L2": L2, "C_Linf": Linf}
+
+
+# ============================================================================
+# 3D extensions: scalar VEM for concentration
+# ============================================================================
+
+
+@dataclass
+class ScalarVEM3D:
+    """Mass and stiffness matrices for linear conforming VEM on a 3D polyhedral mesh.
+
+    Attributes
+    ----------
+    mesh : MeshData3D
+    M : csr_matrix
+        Diagonal (vertex-lumped) mass matrix.
+    K : csr_matrix
+        VEM stiffness matrix scaled by diffusion coefficient.
+    """
+    mesh: object
+    M: csr_matrix
+    K: csr_matrix
+
+
+def assemble_scalar_vem_3d(mesh, diffusion: float) -> ScalarVEM3D:
+    """
+    Assemble vertex-lumped mass and VEM stiffness on a 3D polyhedral mesh.
+
+    Parameters
+    ----------
+    mesh : MeshData3D
+    diffusion : float
+
+    Returns
+    -------
+    ScalarVEM3D
+    """
+    from .vem_core import integral_polyhedron, cross3d, polygon_face_normal_area
+
+    NN = mesh.node.shape[0]
+    Mdiag = np.zeros(NN)
+    ii: List[int] = []
+    jj: List[int] = []
+    ss: List[float] = []
+
+    for iel, ids in enumerate(mesh.elem):
+        ids_arr = np.array(ids, dtype=int)
+        Nv = len(ids_arr)
+        verts = mesh.node[ids_arr]
+        xK, yK, zK = mesh.centroid[iel]
+        hK = mesh.diameter[iel]
+        volK = mesh.volume[iel]
+
+        # Monomial basis of degree ≤ 1: {1, x̂, ŷ, ẑ}
+        x = verts[:, 0]; y = verts[:, 1]; z = verts[:, 2]
+        D = np.column_stack([
+            np.ones(Nv),
+            (x - xK) / hK,
+            (y - yK) / hK,
+            (z - zK) / hK,
+        ])  # (Nv, 4)
+
+        # B matrix: consistency from face normal integrals
+        B = np.zeros((4, Nv))
+        B[0, :] = 1.0 / Nv
+
+        # Face integrals of vertex basis against outward normal
+        int_phi_n = np.zeros((Nv, 3))
+        face_ids = mesh.elem2face[iel]
+        for j, fid in enumerate(face_ids):
+            fverts = mesh.faces_of_elem[iel][j]
+            fv = np.asarray(fverts, dtype=float)
+            nfv = len(fv)
+            _, farea, _ = polygon_face_normal_area(fv)
+
+            # Outward face normal (from element perspective)
+            ecent = mesh.centroid[iel]
+            fcent = mesh.face_centroid[fid]
+            outward_dir = fcent - ecent
+            fnrm_global = mesh.face_normal[fid]
+            if np.dot(fnrm_global, outward_dir) < 0:
+                fnrm_global = -fnrm_global
+
+            # Determine vertex indices on this face
+            for vi in range(nfv):
+                fv_pt = fv[vi]
+                dist = np.sum((verts - fv_pt.reshape(1, 3)) ** 2, axis=1)
+                idx_match = int(np.argmin(dist))
+                int_phi_n[idx_match] += (1.0 / nfv) * farea * fnrm_global
+
+        B[1, :] = int_phi_n[:, 0] / hK
+        B[2, :] = int_phi_n[:, 1] / hK
+        B[3, :] = int_phi_n[:, 2] / hK
+
+        G = B @ D
+        try:
+            Pis = np.linalg.solve(G, B)
+        except np.linalg.LinAlgError:
+            Pis = np.linalg.pinv(G) @ B
+
+        Pi = D @ Pis
+        Ggrad = G.copy()
+        Ggrad[0, :] = 0.0
+        Ggrad[:, 0] = 0.0
+        Acons = Pis.T @ Ggrad @ Pis
+        alpha = max(float(np.trace(Acons)) / max(Nv, 1), 1.0)
+        Astab = alpha * ((np.eye(Nv) - Pi).T @ (np.eye(Nv) - Pi))
+        AK = diffusion * (Acons + Astab)
+
+        # Assemble
+        for a, ia in enumerate(ids_arr):
+            Mdiag[ia] += volK / Nv
+            for b, ib in enumerate(ids_arr):
+                ii.append(ia)
+                jj.append(ib)
+                ss.append(AK[a, b])
+
+    M = csr_matrix(
+        (Mdiag, (np.arange(NN), np.arange(NN))), shape=(NN, NN)
+    )
+    K = coo_matrix((ss, (ii, jj)), shape=(NN, NN)).tocsr()
+    return ScalarVEM3D(mesh, M, K)
+
+
+def nodal_interpolator_3d(
+    node: Array, values: Array
+) -> Callable[[Array], Array]:
+    """Piecewise linear nodal interpolation in 3D with nearest-neighbour fallback.
+
+    Parameters
+    ----------
+    node : ndarray of shape (NN, 3)
+    values : ndarray of shape (NN,)
+
+    Returns
+    -------
+    interp : callable (n, 3) → (n,)
+    """
+    vals = np.asarray(values, dtype=float)
+    NN = len(node)
+
+    # For large meshes, KDTree nearest-neighbour is much faster than
+    # LinearNDInterpolator (which builds a 3D Delaunay triangulation).
+    if NN > 50000:
+        try:
+            from scipy.spatial import cKDTree
+            tree = cKDTree(node)
+            def interp(pts: Array) -> Array:
+                pts2 = np.atleast_2d(pts)
+                _, idx = tree.query(pts2, k=1, workers=-1)
+                return vals[idx]
+            return interp
+        except ImportError:
+            pass
+
+    try:
+        from scipy.interpolate import LinearNDInterpolator, NearestNDInterpolator
+        if NN >= 4:
+            lin = LinearNDInterpolator(node, vals, fill_value=np.nan)
+            near = NearestNDInterpolator(node, vals)
+
+            def interp(pts: Array) -> Array:
+                pts2 = np.atleast_2d(pts)
+                out = np.asarray(lin(pts2), dtype=float)
+                bad = ~np.isfinite(out)
+                if np.any(bad):
+                    out[bad] = near(pts2[bad])
+                return out
+            return interp
+    except ImportError:
+        pass
+
+    def interp(pts: Array) -> Array:
+        pts2 = np.atleast_2d(pts)
+        d2 = ((pts2[:, None, :] - node[None, :, :]) ** 2).sum(axis=2)
+        idx = np.argmin(d2, axis=1)
+        return vals[idx]
+    return interp
+
+
+def assemble_scalar_load_3d(
+    mesh,   # MeshData3D
+    source: Callable[[Array], Array],
+) -> Array:
+    """Vertex-lumped load vector in 3D.
+
+    Element integral is distributed equally to vertices.
+    Returns (NN,) array.
+    """
+    from .vem_core import integral_polyhedron
+
+    F = np.zeros(mesh.node.shape[0])
+    for iel, ids in enumerate(mesh.elem):
+        verts = mesh.node[np.array(ids, dtype=int)]
+        val = float(integral_polyhedron(lambda pts: source(pts), verts, mesh.faces_of_elem[iel]))
+        for i in ids:
+            F[i] += val / len(ids)
+    return F
+
+
+def left_boundary_nodes_3d(mesh, L: float = 1.0) -> Array:
+    """Indices of nodes on the left boundary x = 0 in 3D.
+
+    Parameters
+    ----------
+    mesh : MeshData3D
+    L : float
+
+    Returns
+    -------
+    idx : ndarray of int
+    """
+    tol = 1e-12 * max(1.0, L)
+    return np.where(np.abs(mesh.node[:, 0]) <= tol)[0]
+
+
+def solve_transport_characteristic_vem_3d(
+    mesh,       # MeshData3D
+    pde,        # ProblemData (3D)
+    darcy,      # DarcyResult3D
+    T_end: float = 0.8,
+    dt_cfl: float = 0.4,
+) -> Dict[str, object]:
+    """3D tracer transport with RK4 characteristics and scalar VEM diffusion.
+
+    Parameters
+    ----------
+    mesh : MeshData3D
+    pde : ProblemData
+    darcy : DarcyResult3D
+    T_end : float
+    dt_cfl : float
+
+    Returns
+    -------
+    result : dict
+        Keys: C, dt, nsteps, u_cell, umax.
+    """
+    from .mvem_solver import (
+        projected_velocity_at_cell_centers_3d,
+        cell_center_sampler_3d,
+        departure_points_rk4_3d,
+    )
+
+    scalar = assemble_scalar_vem_3d(mesh, pde.d_m)
+    h = np.mean(mesh.volume) ** (1.0 / 3.0)
+
+    u_cell = projected_velocity_at_cell_centers_3d(darcy)
+    speed = np.linalg.norm(u_cell, axis=1)
+    umax = max(float(np.max(speed)), 1e-14)
+    dt0 = dt_cfl * h / umax
+    nsteps = max(1, int(math.ceil(T_end / dt0)))
+    dt_dyn = T_end / nsteps
+
+    # Use a fixed moderate dt for 3D (characteristic method is stable)
+    dt = min(dt_dyn, 0.01)
+    if dt < dt_dyn:
+        nsteps = max(1, int(math.ceil(T_end / dt)))
+
+    vel = cell_center_sampler_3d(mesh, u_cell)
+    C = pde.c_initial(mesh.node)
+    bd_left = left_boundary_nodes_3d(mesh, pde.L)
+    is_dirichlet = np.zeros(mesh.node.shape[0], dtype=bool)
+    is_dirichlet[bd_left] = True
+    free = ~is_dirichlet
+
+    C[bd_left] = pde.c_inlet(mesh.node[bd_left], 0.0)
+
+    A_mat = pde.phi * scalar.M + dt * scalar.K
+    A_ff = A_mat[free][:, free].tocsc()
+    A_fd = A_mat[free][:, is_dirichlet].tocsr()
+    solve_free = factorized(A_ff)
+
+    zero_load = np.zeros(mesh.node.shape[0])
+    mass_history: List[Tuple[float, float, float]] = []
+
+    for n in range(1, nsteps + 1):
+        t_np1 = n * dt
+        dep = departure_points_rk4_3d(mesh.node, vel, dt, pde.phi, L=pde.L)
+        C_old = nodal_interpolator_3d(mesh.node, C)(dep)
+
+        if getattr(pde, "source_is_zero", False):
+            F = zero_load
+        else:
+            F = assemble_scalar_load_3d(
+                mesh, lambda pts, tt=t_np1: pde.c_source(pts, tt)
+            )
+
+        rhs = pde.phi * (scalar.M @ C_old) + dt * F
+
+        C_new = np.zeros_like(C)
+        gD = pde.c_inlet(mesh.node[is_dirichlet], t_np1)
+        C_new[is_dirichlet] = gD
+        rhs_free = rhs[free] - A_fd @ gD
+        C_new[free] = solve_free(rhs_free)
+        C = np.clip(C_new, 0.0, 1.0)
+
+        mass = float(np.sum(scalar.M.diagonal() * C))
+        mass_history.append((t_np1, mass, float(np.max(C))))
+
+    return {
+        "C": C,
+        "dt": dt,
+        "nsteps": nsteps,
+        "u_cell": u_cell,
+        "umax": umax,
+        "mass_history": np.asarray(mass_history),
+    }
