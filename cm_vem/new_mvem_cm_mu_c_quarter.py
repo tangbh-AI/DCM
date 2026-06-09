@@ -253,6 +253,7 @@ class ProblemData:
 def channel_permeability_scalar(pts: Array) -> Array:
     """Scalar permeability used in the heterogeneous channel experiment."""
     pts = np.atleast_2d(pts)
+    a = np.random.uniform(1.0, 1000, size=pts.shape[0])
     x, y = pts[:, 0], pts[:, 1]
     centerline = 0.5 + 0.1 * np.sin(10.0 * x)
     k = np.exp(-((y - centerline) / 0.1) ** 2)
@@ -344,8 +345,8 @@ def default_point_source_problem(
         mu_resident=mu_resident,
         mu_injected=mu_injected,
         point_source_strengths={
-            (0.0, 0.5):  1.0,   # source
-            (1.0, 0.5): -1.0    # sink
+            (0.0, 0.5):  0.1,   # source
+            (1.0, 0.5): -0.1    # sink
         }
     )
 
@@ -885,6 +886,7 @@ def run_experiment(n: int = 64,
                    every_vis: int = 10,
                    output_dir: str = "outputs_point_source",
                    d_m: float = 1e-4,
+                   phi: float = 0.1,
                    dt_cfl: float = 0.4,
                    mu_resident: float = 1.0,
                    mu_injected: float = 0.2,
@@ -936,12 +938,13 @@ def run_experiment(n: int = 64,
 if __name__ == "__main__":
     # Run the point‑source experiment
     run_experiment(
-        n=100,          # grid resolution
+        n=128,          # grid resolution
         T_end=5.0,     # simulation end time
-        every_vis=5,   # save concentration plots every 5 steps
+        every_vis=10,   # save concentration plots every 10 steps
         output_dir="point_source_results",
-        d_m=1e-4,
-        mu_resident=1.0,
-        mu_injected=0.2,
+        d_m=1e-5,
+        phi=0.1,
+        mu_resident=0.6,
+        mu_injected=1.2,
         viscosity_update_every=10,
     )

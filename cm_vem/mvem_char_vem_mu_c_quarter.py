@@ -906,7 +906,7 @@ def solve_transport_characteristic_vem(mesh: MeshData, pde: ProblemData, darcy: 
         umax = max(float(np.max(speed)), 1e-14)
         vel = cell_center_sampler(mesh, u_cell)
 
-    dt0 = dt_cfl * h / umax
+    # dt0 = dt_cfl * h / umax
     # nsteps = max(1, int(math.ceil(T_end / dt0)))
     
     # dt = T_end / nsteps
@@ -978,6 +978,7 @@ def run_experiment(n: int = 64,
                    output_dir: str = "outputs_mu_c_quarter",
                    inflow_flux: float = 1.0,
                    d_m: float = 1e-4,
+                   phi: float = 0.1,
                    inlet_width: float = 0.35,
                    flux_width: float = 0.075,
                    dt_cfl: float = 0.4,
@@ -1003,6 +1004,7 @@ def run_experiment(n: int = 64,
         outlet_center=0.5,
         mu_resident=mu_resident,
         mu_injected=mu_injected,
+        phi=phi,
     )
 
     node, elem = make_quad_mesh(n, n, L=pde.L)
@@ -1035,6 +1037,7 @@ def run_experiment(n: int = 64,
     print(f"time steps        = {trans['nsteps']}")
     print(f"max |u_h|         = {trans['umax']:.6e}")
     print(f"diffusion d_m     = {d_m:.6e}")
+    print(f"phi               = {phi:.6e}")
     print(f"mu_resident(c=0)  = {mu_resident:.6e}")
     print(f"mu_injected(c=1)  = {mu_injected:.6e}")
     print(f"viscosity update every = {viscosity_update_every} step(s)")
@@ -1050,9 +1053,10 @@ if __name__ == "__main__":
     # Change these parameters as needed.  n=32 is faster for debugging;
     # n=64 gives a clearer channel-following plume.
     run_experiment(
-    n=128,
-    T_end=8,
+    n=100,
+    T_end=3,
+    phi=0.1,
     every_vis=10,
-    inflow_flux=0.2,
+    inflow_flux=0.1,
     d_m=1e-4,
 )
