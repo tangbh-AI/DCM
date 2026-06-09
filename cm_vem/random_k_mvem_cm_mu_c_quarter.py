@@ -942,7 +942,7 @@ if __name__ == "__main__":
         n=128,          # grid resolution
         T_end=5.0,     # simulation end time
         every_vis=10,   # save concentration plots every 10 steps
-        output_dir="point_source_results",
+        output_dir="random_k_point_source_results",
         d_m=1e-5,
         phi=0.1,
         mu_resident=0.6,
