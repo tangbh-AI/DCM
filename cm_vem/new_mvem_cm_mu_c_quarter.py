@@ -344,8 +344,8 @@ def default_point_source_problem(
         mu_resident=mu_resident,
         mu_injected=mu_injected,
         point_source_strengths={
-            (0.0, 0.5):  1,   # source
-            (1.0, 0.5): -1    # sink
+            (0.0, 0.5):  0.01,   # source
+            (1.0, 0.5): -0.01    # sink
         }
     )
 
@@ -786,7 +786,7 @@ def plot_permeability_velocity(mesh: MeshData, pde: ProblemData, darcy: DarcyRes
 
 
 def solve_transport_characteristic_vem(mesh: MeshData, pde: ProblemData, darcy: DarcyResult,
-                                       T_end: float = 0.8, dt_cfl: float = 0.4,
+                                       T_end: float = 0.8, dt_cfl=0.5,
                                        every_vis: int = 10,
                                        output_dir: str = "outputs_channel_mvem/frames",
                                        viscosity_update_every: int = 20) -> Dict[str, object]:
@@ -895,6 +895,7 @@ def run_experiment(n: int = 64,
     frames_dir = os.path.join(output_dir, "frames")
     pde = default_point_source_problem(
         d_m=d_m,
+        phi=phi,
         mu_resident=mu_resident,
         mu_injected=mu_injected,
     )
@@ -940,11 +941,11 @@ if __name__ == "__main__":
     run_experiment(
         n=128,          # grid resolution
         T_end=5.0,     # simulation end time
-        every_vis=10,   # save concentration plots every 10 steps
+        every_vis=8,   # save concentration plots every 10 steps
         output_dir="point_source_results",
         d_m=1e-4,
-        phi=1,
-        mu_resident=1,
-        mu_injected=2,
+        phi=0.1,
+        mu_resident=0.6,
+        mu_injected=1.2,
         viscosity_update_every=10,
     )
