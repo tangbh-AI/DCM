@@ -1,14 +1,17 @@
 """
-pure_mvem_char_vem.py
+random_k_mvem_cm_mu_c_quarter.py
 
 Pure-Python lowest-order mixed VEM (mVEM) Darcy solver + traditional
 characteristic method + self-coded linear conforming VEM concentration solver.
 
-Modified version: 
+Modified version:
   - g = 0 (no‑flux boundary everywhere)
   - Point source f=+1 at (0,0.5), point sink f=-1 at (1,0.5)
   - Concentration source s = (1-c) at (0,0.5), zero elsewhere
-  - All other settings unchanged (permeability, viscosity law, etc.)
+  - Permeability amplitude uses Perlin-like multi-octave smoothed random field
+    (spatially coherent, nearby regions have similar permeability)
+    instead of uncorrelated uniform(1, 1000) sampling.
+  - All other settings unchanged (viscosity law, etc.)
 
 Dependencies: numpy, scipy, matplotlib.
 """
@@ -24,10 +27,15 @@ import numpy as np
 from scipy.sparse import coo_matrix, csr_matrix, bmat, lil_matrix
 from scipy.sparse.linalg import spsolve, factorized
 try:
-    from scipy.interpolate import LinearNDInterpolator, NearestNDInterpolator
+    from scipy.interpolate import LinearNDInterpolator, NearestNDInterpolator, RegularGridInterpolator
 except Exception:  # pragma: no cover
     LinearNDInterpolator = None
     NearestNDInterpolator = None
+    RegularGridInterpolator = None
+try:
+    from scipy.ndimage import gaussian_filter
+except Exception:  # pragma: no cover
+    gaussian_filter = None
 import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
@@ -224,6 +232,108 @@ def find_cell_containing_point(mesh: MeshData, point: Array) -> int:
     return int(np.argmin(dists))
 
 # -----------------------------------------------------------------------------
+# Perlin-like spatially coherent permeability field
+# -----------------------------------------------------------------------------
+
+def make_perlin_like_field_sampler(
+    L: float = 1.0,
+    grid_res: int = 128,
+    value_range: Tuple[float, float] = (1.0, 1000.0),
+    octaves: int = 3,
+    base_sigma_factor: float = 6.0,
+    seed: int = 42,
+) -> Callable[[Array], Array]:
+    """Create a callable that returns spatially-coherent permeability multipliers.
+
+    Uses multi-octave Gaussian-smoothed random fields to approximate Perlin
+    noise behaviour. The resulting field has:
+      - spatial coherence: nearby points have similar values
+      - multi-scale structure: large contiguous regions with fine detail
+      - reproducibility: fixed seed produces the same field every time
+
+    Parameters
+    ----------
+    L : float
+        Domain side length [0, L]^2.
+    grid_res : int
+        Resolution of the underlying noise grid. Higher = finer detail.
+    value_range : (float, float)
+        Output range for the permeability multiplier.
+    octaves : int
+        Number of octaves (scale layers) to stack. More octaves = richer
+        multi-scale texture.
+    base_sigma_factor : float
+        Controls the base smoothing radius: sigma_base = grid_res / base_sigma_factor.
+        Smaller factor = larger smooth regions.
+    seed : int
+        Random seed for reproducibility.
+
+    Returns
+    -------
+    sampler : callable
+        A function sampler(pts) that accepts (N, 2) arrays of query points
+        and returns an (N,) array of permeability multiplier values.
+    """
+    if gaussian_filter is None or RegularGridInterpolator is None:
+        # Fallback: return a simple uniform random sampler
+        rng = np.random.RandomState(seed)
+        def fallback(pts: Array) -> Array:
+            pts = np.atleast_2d(pts)
+            return rng.uniform(value_range[0], value_range[1], size=pts.shape[0])
+        return fallback
+
+    rng = np.random.RandomState(seed)
+
+    field = np.zeros((grid_res, grid_res), dtype=float)
+    x_grid = np.linspace(0.0, L, grid_res)
+    y_grid = np.linspace(0.0, L, grid_res)
+
+    for octave in range(octaves):
+        # Each octave gets its own independent random seed
+        octave_seed = seed + octave * 997 + octave * octave * 31
+        rng_oct = np.random.RandomState(octave_seed)
+        raw = rng_oct.uniform(0.0, 1.0, size=(grid_res, grid_res))
+
+        # Decreasing sigma per octave → finer detail at higher octaves
+        sigma = grid_res / (base_sigma_factor * (2 ** octave))
+        sigma = max(sigma, 0.6)  # prevent degenerate smoothing at high octaves
+        smoothed = gaussian_filter(raw, sigma=sigma, mode='wrap')
+
+        # Normalize each octave to [0, 1] before weighting
+        s_min, s_max = smoothed.min(), smoothed.max()
+        if s_max - s_min > 1e-14:
+            smoothed = (smoothed - s_min) / (s_max - s_min)
+
+        # Weighted sum: each octave contributes with decreasing amplitude
+        weight = 0.5 ** octave
+        field += smoothed * weight
+
+    # Normalize final field to [0, 1], then scale to value_range
+    f_min, f_max = field.min(), field.max()
+    if f_max - f_min > 1e-14:
+        field = (field - f_min) / (f_max - f_min)
+    field = value_range[0] + field * (value_range[1] - value_range[0])
+
+    # Build cubic spline interpolator for smooth evaluation at arbitrary points
+    interp = RegularGridInterpolator(
+        (x_grid, y_grid), field.T,
+        method='cubic',
+        bounds_error=False,
+        fill_value=None,
+    )
+
+    def sampler(pts: Array) -> Array:
+        pts = np.atleast_2d(pts)
+        # Clip query points to domain to avoid extrapolation artefacts
+        pts_clipped = np.clip(pts, 0.0, L)
+        values = interp(pts_clipped)
+        # Clamp output to the specified value range
+        return np.clip(np.asarray(values, dtype=float), value_range[0], value_range[1])
+
+    return sampler
+
+
+# -----------------------------------------------------------------------------
 # Manufactured problem data
 # -----------------------------------------------------------------------------
 
@@ -246,14 +356,29 @@ class ProblemData:
     concentration_sampler: Optional[Callable[[Array], Array]] = None
     # Point source/sink for Darcy and concentration
     point_source_strengths: Optional[Dict[Tuple[float, float], float]] = None
-    # For concentration: we need a mapping (point) -> function of c
-    # We will handle this inside the transport solver directly.
+    # Perlin-like spatially coherent permeability sampler
+    perm_sampler: Optional[Callable[[Array], Array]] = None
 
 
-def channel_permeability_scalar(pts: Array) -> Array:
-    """Scalar permeability used in the heterogeneous channel experiment."""
+def channel_permeability_scalar(
+    pts: Array,
+    perm_sampler: Optional[Callable[[Array], Array]] = None,
+) -> Array:
+    """Scalar permeability with sinuous high-K channel band.
+
+    The channel geometry is fixed: a sine-warped centreline with Gaussian
+    cross-section.  The permeability *magnitude* inside the channel is
+    modulated by ``perm_sampler`` (a Perlin-like spatially coherent field
+    when provided).  If ``perm_sampler`` is None, the original uncorrelated
+    uniform(1, 1000) sampling is used as a fallback.
+    """
     pts = np.atleast_2d(pts)
-    a = np.random.uniform(1.0, 1000, size=pts.shape[0])
+
+    if perm_sampler is not None:
+        a = perm_sampler(pts)
+    else:
+        # Original behaviour: independent uniform noise per query point
+        a = np.random.uniform(1.0, 1000, size=pts.shape[0])
 
     x, y = pts[:, 0], pts[:, 1]
     centerline = 0.5 + 0.1 * np.sin(10.0 * x)
@@ -279,17 +404,34 @@ def default_point_source_problem(
     d_m: float = 5e-5,
     mu_resident: float = 1.0,
     mu_injected: float = 0.2,
+    # Perlin-like permeability field parameters
+    perm_noise_grid_res: int = 128,
+    perm_noise_octaves: int = 3,
+    perm_noise_base_sigma: float = 6.0,
+    perm_noise_seed: int = 42,
+    perm_value_range: Tuple[float, float] = (1.0, 1000.0),
 ) -> ProblemData:
     """
-    Point‑source driven flow:
+    Point‑source driven flow with Perlin-like spatially coherent permeability:
       - f = +1 at (0, 0.5), f = -1 at (1, 0.5), zero elsewhere
       - g = 0 on all boundaries
       - s = (1 - c) at (0, 0.5), zero elsewhere
-      - Permeability and viscosity same as original channel.
+      - Permeability: sinuous high-K channel band modulated by a multi-octave
+        smoothed random field (Perlin-like) instead of uncorrelated uniform noise.
     """
+    # Build the spatially-coherent permeability sampler once
+    perm_sampler = make_perlin_like_field_sampler(
+        L=L,
+        grid_res=perm_noise_grid_res,
+        value_range=perm_value_range,
+        octaves=perm_noise_octaves,
+        base_sigma_factor=perm_noise_base_sigma,
+        seed=perm_noise_seed,
+    )
+
     def K_fun(pts: Array) -> Array:
         pts = np.atleast_2d(pts)
-        k = channel_permeability_scalar(pts)
+        k = channel_permeability_scalar(pts, perm_sampler=perm_sampler)
         out = np.zeros((pts.shape[0], 2, 2), dtype=float)
         out[:, 0, 0] = k
         out[:, 1, 1] = k
@@ -297,7 +439,7 @@ def default_point_source_problem(
 
     def K_inv_fun(pts: Array) -> Array:
         pts = np.atleast_2d(pts)
-        k = channel_permeability_scalar(pts)
+        k = channel_permeability_scalar(pts, perm_sampler=perm_sampler)
         out = np.zeros((pts.shape[0], 2, 2), dtype=float)
         out[:, 0, 0] = 1.0 / k
         out[:, 1, 1] = 1.0 / k
@@ -348,7 +490,8 @@ def default_point_source_problem(
         point_source_strengths={
             (0.0, 0.5):  0.01,   # source
             (1.0, 0.5): -0.01    # sink
-        }
+        },
+        perm_sampler=perm_sampler,
     )
 
 
@@ -758,12 +901,14 @@ def plot_concentration_frame(mesh: MeshData, C: Array, t: float, step: int,
 def plot_permeability_velocity(mesh: MeshData, pde: ProblemData, darcy: DarcyResult,
                                output_dir: str) -> str:
     os.makedirs(output_dir, exist_ok=True)
-    k_node = channel_permeability_scalar(mesh.node)
+    # Use the Perlin-like sampler from ProblemData for consistent visualisation
+    perm_sampler = getattr(pde, "perm_sampler", None)
+    k_node = channel_permeability_scalar(mesh.node, perm_sampler=perm_sampler)
     u_cell = projected_velocity_at_cell_centers(darcy)
     fig, ax = plt.subplots(figsize=(6.0, 5.2))
     tri = ax.tripcolor(mesh.node[:, 0], mesh.node[:, 1], k_node, shading="gouraud", cmap="magma")
     cb = fig.colorbar(tri, ax=ax)
-    cb.set_label("permeability k(x,y)")
+    cb.set_label("permeability k(x,y)  [Perlin-like field]")
     skip = max(1, len(mesh.centroid) // 900)
     ax.quiver(mesh.centroid[::skip, 0], mesh.centroid[::skip, 1],
               u_cell[::skip, 0], u_cell[::skip, 1], color="white", alpha=0.75)
@@ -774,7 +919,7 @@ def plot_permeability_velocity(mesh: MeshData, pde: ProblemData, darcy: DarcyRes
                edgecolors="black", linewidths=0.8, zorder=5,
                marker="*", label="source / sink")
     ax.legend(loc="upper right", frameon=True)
-    ax.set_title("Permeability field and projected Darcy velocity")
+    ax.set_title("Permeability field (Perlin-like) and projected Darcy velocity")
     ax.set_xlabel("x")
     ax.set_ylabel("y")
     ax.set_xlim(0.0, pde.L)
@@ -891,8 +1036,18 @@ def run_experiment(n: int = 64,
                    dt_cfl: float = 0.4,
                    mu_resident: float = 1.0,
                    mu_injected: float = 0.2,
-                   viscosity_update_every: int = 10):
-    """Run point‑source driven miscible displacement experiment."""
+                   viscosity_update_every: int = 10,
+                   # Perlin-like permeability field parameters
+                   perm_noise_grid_res: int = 128,
+                   perm_noise_octaves: int = 3,
+                   perm_noise_base_sigma: float = 6.0,
+                   perm_noise_seed: int = 42):
+    """Run point‑source driven miscible displacement experiment.
+
+    The permeability field uses a Perlin-like multi-octave smoothed random
+    field, producing spatially coherent high-K patches inside the sinuous
+    channel band.
+    """
     os.makedirs(output_dir, exist_ok=True)
     frames_dir = os.path.join(output_dir, "frames")
     pde = default_point_source_problem(
@@ -900,6 +1055,10 @@ def run_experiment(n: int = 64,
         phi=phi,
         mu_resident=mu_resident,
         mu_injected=mu_injected,
+        perm_noise_grid_res=perm_noise_grid_res,
+        perm_noise_octaves=perm_noise_octaves,
+        perm_noise_base_sigma=perm_noise_base_sigma,
+        perm_noise_seed=perm_noise_seed,
     )
 
     node, elem = make_quad_mesh(n, n, L=pde.L)
@@ -908,7 +1067,7 @@ def run_experiment(n: int = 64,
     C0 = pde.c_initial(mesh.node)
     pde.concentration_sampler = nodal_interpolator(mesh.node, C0)
 
-    print("Solving Darcy flow with heterogeneous permeability and point source/sink...")
+    print("Solving Darcy flow with Perlin-like heterogeneous permeability and point source/sink...")
     darcy = solve_darcy_mixed_vem(mesh, pde)
 
     pv_path = plot_permeability_velocity(mesh, pde, darcy, output_dir)
@@ -932,6 +1091,8 @@ def run_experiment(n: int = 64,
     print(f"mu_resident(c=0)  = {mu_resident:.6e}")
     print(f"mu_injected(c=1)  = {mu_injected:.6e}")
     print(f"viscosity update every = {viscosity_update_every} step(s)")
+    print(f"perlin noise seed = {perm_noise_seed}")
+    print(f"perlin noise octaves = {perm_noise_octaves}")
     print(f"fig: K and u      = {pv_path}")
     print(f"frames directory  = {frames_dir}")
     print(f"summary csv       = {csv_path}")
@@ -939,10 +1100,10 @@ def run_experiment(n: int = 64,
 
 
 if __name__ == "__main__":
-    # Run the point‑source experiment
+    # Run the point‑source experiment with Perlin-like permeability field
     run_experiment(
         n=128,          # grid resolution
-        T_end=6.0,     # simulation end time
+        T_end=6.0,      # simulation end time
         every_vis=10,   # save concentration plots every 10 steps
         output_dir="random_k_point_source_results",
         d_m=1e-5,
@@ -950,4 +1111,9 @@ if __name__ == "__main__":
         mu_resident=0.6,
         mu_injected=1.2,
         viscosity_update_every=10,
+        # Perlin-like noise parameters
+        perm_noise_grid_res=128,
+        perm_noise_octaves=3,
+        perm_noise_base_sigma=6.0,
+        perm_noise_seed=42,
     )
