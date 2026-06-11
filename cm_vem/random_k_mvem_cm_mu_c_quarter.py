@@ -488,8 +488,8 @@ def default_point_source_problem(
         mu_resident=mu_resident,
         mu_injected=mu_injected,
         point_source_strengths={
-            (0.0, 0.5):  0.01,   # source
-            (1.0, 0.5): -0.01    # sink
+            (0.0, 0.5):  0.05,   # source
+            (1.0, 0.5): -0.05    # sink
         },
         perm_sampler=perm_sampler,
     )
@@ -1106,14 +1106,14 @@ if __name__ == "__main__":
         T_end=6.0,      # simulation end time
         every_vis=10,   # save concentration plots every 10 steps
         output_dir="random_k_point_source_results",
-        d_m=1e-5,
-        phi=0.1,
+        d_m=1e-4,
+        phi=1,
         mu_resident=0.6,
         mu_injected=1.2,
         viscosity_update_every=10,
         # Perlin-like noise parameters
-        perm_noise_grid_res=128,
-        perm_noise_octaves=3,
-        perm_noise_base_sigma=6.0,
+        perm_noise_grid_res=160,
+        perm_noise_octaves=50,
+        perm_noise_base_sigma=50.0,
         perm_noise_seed=42,
     )

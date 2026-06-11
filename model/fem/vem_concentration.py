@@ -242,12 +242,20 @@ def solve_transport_characteristic_vem(
     darcy: DarcyResult,
     T_end: float = 0.8,
     dt_cfl: float = 0.4,
+    fixed_dt: Optional[float] = None,
+    viscosity_update_every: int = 0,
+    darcy_update_callback: Optional[Callable] = None,
+    point_sources: Optional[
+        Dict[Tuple[float, float], Callable[[float, float], float]]
+    ] = None,
+    output_dir: Optional[str] = None,
+    every_vis: int = 0,
 ) -> Dict[str, object]:
     """
     Tracer transport with RK4 characteristics and scalar VEM diffusion.
 
-    The time step is chosen from a convective scale; diffusion is fully
-    implicit.
+    Supports CFL-based or fixed time stepping, viscosity-coupled Darcy
+    updates, point sources, and optional frame output.
 
     Parameters
     ----------
@@ -259,45 +267,99 @@ def solve_transport_characteristic_vem(
     T_end : float
         Final simulation time.
     dt_cfl : float
-        CFL-like factor for convective time-step selection.
+        CFL-like factor for convective time-step selection (ignored if
+        fixed_dt is given).
+    fixed_dt : float, optional
+        If provided, use this fixed time step.
+    viscosity_update_every : int
+        If > 0, re-solve Darcy every N steps for viscosity coupling.
+    darcy_update_callback : callable, optional
+        Called as ``darcy_update_callback(C)`` to refresh Darcy velocity.
+        Must return (darcy_result, u_cell, vel_interpolator, umax).
+    point_sources : dict, optional
+        Mapping {(x,y): strength_fn(c_at_source, t) -> float} for
+        point source/sink terms in the concentration equation.
+    output_dir : str, optional
+        Directory for saving concentration frame images.
+    every_vis : int
+        If > 0, save a frame every N steps.
 
     Returns
     -------
     result : dict
-        Keys: C (final concentration), dt, nsteps, u_cell, umax.
+        Keys: C, dt, nsteps, u_cell, umax, mass_history, frames.
     """
+    import os
+
+    from .mvem_solver import find_cell_containing_point
+
     scalar = assemble_scalar_vem(mesh, pde.d_m)
-    h = math.sqrt(np.mean(mesh.area))
+    NN = mesh.node.shape[0]
 
     u_cell = projected_velocity_at_cell_centers(darcy)
     speed = np.linalg.norm(u_cell, axis=1)
     umax = max(float(np.max(speed)), 1e-14)
-    dt0 = dt_cfl * h / umax
-    nsteps = max(1, int(math.ceil(T_end / dt0)))
-    dt = T_end / nsteps
-
     vel = cell_center_sampler(mesh, u_cell)
-    C = pde.c_initial(mesh.node)
-    bd_left = left_boundary_nodes(mesh, pde.L)
-    is_dirichlet = np.zeros(mesh.node.shape[0], dtype=bool)
-    is_dirichlet[bd_left] = True
-    free = ~is_dirichlet
 
-    # Enforce inlet at t=0
-    C[bd_left] = pde.c_inlet(mesh.node[bd_left], 0.0)
+    if fixed_dt is not None:
+        dt = float(fixed_dt)
+        nsteps = max(1, int(math.ceil(T_end / dt)))
+    else:
+        h = math.sqrt(np.mean(mesh.area))
+        dt0 = dt_cfl * h / umax
+        nsteps = max(1, int(math.ceil(T_end / dt0)))
+        dt = T_end / nsteps
+
+    # Initial concentration
+    C = pde.c_initial(mesh.node)
+
+    # Dirichlet BC discovery
+    bd_left = left_boundary_nodes(mesh, pde.L)
+    has_dirichlet = len(bd_left) > 0
+    is_dirichlet = np.zeros(NN, dtype=bool)
+    if has_dirichlet:
+        is_dirichlet[bd_left] = True
+        C[bd_left] = pde.c_inlet(mesh.node[bd_left], 0.0)
 
     A_mat = pde.phi * scalar.M + dt * scalar.K
-    A_ff = A_mat[free][:, free].tocsc()
-    A_fd = A_mat[free][:, is_dirichlet].tocsr()
-    solve_free = factorized(A_ff)
 
-    zero_load = np.zeros(mesh.node.shape[0])
+    if has_dirichlet:
+        free = ~is_dirichlet
+        A_ff = A_mat[free][:, free].tocsc()
+        A_fd = A_mat[free][:, is_dirichlet].tocsr()
+        solve_free = factorized(A_ff)
+    else:
+        # No-flow: factorise the full matrix
+        solve_full = factorized(A_mat.tocsc())
+
+    # Pre-compute point source cell info
+    point_source_info = None
+    if point_sources is not None:
+        point_source_info = []
+        for (px, py), strength_fn in point_sources.items():
+            src_pt = np.array([px, py])
+            src_cell = find_cell_containing_point(mesh, src_pt)
+            src_nodes = np.array(mesh.elem[src_cell], dtype=int)
+            n_loc = len(src_nodes)
+            point_source_info.append(
+                (src_pt, src_cell, src_nodes, n_loc, strength_fn)
+            )
+
+    zero_load = np.zeros(NN)
+    mass_history: List[Tuple[float, float, float]] = []
+    frame_paths: List[str] = []
+
+    # Initial frame
+    if every_vis > 0 and output_dir is not None:
+        # Defer import to avoid circular dependency
+        pass  # plot function called below if needed
 
     for n in range(1, nsteps + 1):
         t_np1 = n * dt
         dep = departure_points_rk4(mesh.node, vel, dt, pde.phi, L=pde.L)
         C_old = nodal_interpolator(mesh.node, C)(dep)
 
+        # Distributed source term
         if getattr(pde, "source_is_zero", False):
             F = zero_load
         else:
@@ -307,12 +369,54 @@ def solve_transport_characteristic_vem(
 
         rhs = pde.phi * (scalar.M @ C_old) + dt * F
 
-        C_new = np.zeros_like(C)
-        gD = pde.c_inlet(mesh.node[is_dirichlet], t_np1)
-        C_new[is_dirichlet] = gD
-        rhs_free = rhs[free] - A_fd @ gD
-        C_new[free] = solve_free(rhs_free)
+        # Add point source contributions
+        if point_source_info is not None:
+            for (
+                src_pt, src_cell, src_nodes, n_loc, strength_fn
+            ) in point_source_info:
+                c_at_src = float(
+                    nodal_interpolator(mesh.node, C)(
+                        src_pt.reshape(1, 2)
+                    )[0]
+                )
+                src_val = strength_fn(c_at_src, t_np1)
+                rhs[src_nodes] += dt * src_val / n_loc
+
+        if has_dirichlet:
+            C_new = np.zeros_like(C)
+            gD = pde.c_inlet(mesh.node[is_dirichlet], t_np1)
+            C_new[is_dirichlet] = gD
+            rhs_free = rhs[free] - A_fd @ gD
+            C_new[free] = solve_free(rhs_free)
+        else:
+            C_new = solve_full(rhs)
+
         C = np.clip(C_new, 0.0, 1.0)
+
+        # Viscosity coupling: periodic Darcy update
+        if (
+            viscosity_update_every > 0
+            and darcy_update_callback is not None
+            and n % viscosity_update_every == 0
+        ):
+            darcy, u_cell, vel, umax = darcy_update_callback(C)
+
+        mass = float(np.sum(scalar.M.diagonal() * C))
+        mass_history.append((t_np1, mass, float(np.max(C))))
+
+        if (
+            every_vis > 0
+            and output_dir is not None
+            and (n % every_vis == 0 or n == nsteps)
+        ):
+            try:
+                from ..visualization.plot_utils import plot_concentration_frame
+                fp = plot_concentration_frame(
+                    mesh, C, t_np1, n, output_dir, pde
+                )
+                frame_paths.append(fp)
+            except Exception:
+                pass
 
     return {
         "C": C,
@@ -320,6 +424,8 @@ def solve_transport_characteristic_vem(
         "nsteps": nsteps,
         "u_cell": u_cell,
         "umax": umax,
+        "mass_history": np.asarray(mass_history),
+        "frames": frame_paths,
     }
 
 

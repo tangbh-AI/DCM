@@ -51,6 +51,9 @@ from .mvem_solver import (
     mh_eval_factory_3d,
     scaled_m_eval,
     scaled_m_eval_3d,
+    viscosity_from_concentration,
+    find_cell_containing_point,
+    make_perlin_like_field_sampler,
 )
 from .vem_concentration import (
     ScalarVEM,
@@ -125,6 +128,10 @@ __all__ = [
     "departure_points_rk4_3d",
     "mh_eval_factory_3d",
     "scaled_m_eval_3d",
+    # Viscosity and point-location utilities
+    "viscosity_from_concentration",
+    "find_cell_containing_point",
+    "make_perlin_like_field_sampler",
     # Scalar VEM concentration (2D)
     "ScalarVEM",
     "assemble_scalar_vem",

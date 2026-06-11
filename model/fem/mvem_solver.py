@@ -76,6 +76,14 @@ class ProblemData:
         Molecular diffusion coefficient.
     L : float
         Domain size.
+    mu_resident : float
+        Viscosity of resident fluid (for viscosity coupling).
+    mu_injected : float
+        Viscosity of injected fluid (for viscosity coupling).
+    concentration_sampler : callable or None
+        Interpolant c(x, y) → (n,) used for viscosity-dependent K_eff.
+    point_source_strengths : dict or None
+        Point source/sink locations and strengths {(x,y): strength, ...}.
     """
 
     K_fun: Callable[[Array], Array]
@@ -90,6 +98,10 @@ class ProblemData:
     phi: float = 1.0
     d_m: float = 2e-4
     L: float = 1.0
+    mu_resident: float = 1.0
+    mu_injected: float = 0.2
+    concentration_sampler: Optional[Callable[[Array], Array]] = None
+    point_source_strengths: Optional[Dict[Tuple[float, float], float]] = None
 
 
 @dataclass
@@ -115,9 +127,40 @@ class DarcyResult:
 # Local basis helpers
 # ---------------------------------------------------------------------------
 
+def viscosity_from_concentration(
+    c: Array,
+    mu_resident: float = 1.0,
+    mu_injected: float = 0.2,
+) -> Array:
+    """
+    Quarter-power viscosity mixing rule for miscible displacement.
+
+    μ(c) = ((1-c)·μ_res^(-1/4) + c·μ_inj^(-1/4))^(-4)
+
+    Parameters
+    ----------
+    c : ndarray
+        Concentration values.
+    mu_resident : float
+        Viscosity of resident fluid.
+    mu_injected : float
+        Viscosity of injected fluid.
+
+    Returns
+    -------
+    mu : ndarray
+        Effective viscosity at each point.
+    """
+    c = np.clip(np.asarray(c, dtype=float), 0.0, 1.0)
+    a = np.power(max(mu_resident, 1e-14), -0.25)
+    b = np.power(max(mu_injected, 1e-14), -0.25)
+    return np.power((1.0 - c) * a + c * b, -4.0)
+
+
 def local_K_at_cell(pde: ProblemData, xK: Array) -> Tuple[Array, Array]:
     """
-    Evaluate permeability tensor K and its inverse at cell centroid.
+    Evaluate effective permeability tensor K_eff = K / μ(c) and its
+    inverse at a cell centroid, optionally with viscosity coupling.
 
     Parameters
     ----------
@@ -127,12 +170,21 @@ def local_K_at_cell(pde: ProblemData, xK: Array) -> Tuple[Array, Array]:
 
     Returns
     -------
-    K : ndarray of shape (2, 2)
-    Ki : ndarray of shape (2, 2)
+    K_eff : ndarray of shape (2, 2)
+    Ki_eff : ndarray of shape (2, 2)
     """
     K = np.asarray(pde.K_fun(xK.reshape(1, 2))[0], dtype=float)
     Ki = np.asarray(pde.K_inv_fun(xK.reshape(1, 2))[0], dtype=float)
-    return K, Ki
+    mu = 1.0
+    if pde.concentration_sampler is not None:
+        cK = float(
+            np.asarray(pde.concentration_sampler(xK.reshape(1, 2)))
+            .reshape(-1)[0]
+        )
+        mu = float(
+            viscosity_from_concentration(cK, pde.mu_resident, pde.mu_injected)
+        )
+    return K / mu, Ki * mu
 
 
 def mh_eval_factory(K: Array, xK: float, yK: float, hK: float) -> Callable[[Array], Array]:
@@ -392,6 +444,12 @@ def solve_darcy_mixed_vem(
             }
         )
 
+    # Add point source/sink contributions to rhs_p
+    if pde.point_source_strengths is not None:
+        for (px, py), strength in pde.point_source_strengths.items():
+            cell_idx = find_cell_containing_point(mesh, np.array([px, py]))
+            rhs_p[cell_idx] += strength
+
     # Global matrices
     A = coo_matrix((ssA, (iiA, jjA)), shape=(NNdofA, NNdofA)).tocsr()
     B = coo_matrix((ssB, (iiB, jjB)), shape=(NNdofA, NNdofB)).tocsr()
@@ -607,16 +665,23 @@ def departure_points_rk4(
 # Heterogeneous permeability example
 # ---------------------------------------------------------------------------
 
-def channel_permeability_scalar(pts: Array) -> Array:
+def channel_permeability_scalar(
+    pts: Array,
+    perm_sampler: Optional[Callable[[Array], Array]] = None,
+) -> Array:
     """
     Scalar permeability for the heterogeneous channel benchmark.
 
-    k(x,y) = max(exp(-((y - 0.5 - 0.1·sin(10x)) / 0.1)²), 0.01)
+    k(x,y) = a * max(exp(-((y - 0.5 - 0.1·sin(10x)) / 0.1)²), 0.01) + 0.01
+
+    where a is optionally modulated by a spatial permeability sampler.
 
     Parameters
     ----------
     pts : ndarray of shape (n, 2)
         Spatial coordinates.
+    perm_sampler : callable, optional
+        If given, evaluates a(x,y) → (n,) to modulate the channel amplitude.
 
     Returns
     -------
@@ -627,7 +692,155 @@ def channel_permeability_scalar(pts: Array) -> Array:
     x, y = pts[:, 0], pts[:, 1]
     centerline = 0.5 + 0.1 * np.sin(10.0 * x)
     k = np.exp(-((y - centerline) / 0.1) ** 2)
-    return np.maximum(k, 0.01)
+    k = np.maximum(k, 0.01)
+    if perm_sampler is not None:
+        a = np.asarray(perm_sampler(pts), dtype=float)
+        return a * k + 0.01
+    return k
+
+
+# ---------------------------------------------------------------------------
+# Point location utilities
+# ---------------------------------------------------------------------------
+
+def point_in_polygon(pt: Array, poly: Array) -> bool:
+    """
+    Ray-casting test: is a point inside a polygon?
+
+    Parameters
+    ----------
+    pt : ndarray of shape (2,)
+        Query point.
+    poly : ndarray of shape (Nv, 2)
+        Polygon vertices in CCW order.
+
+    Returns
+    -------
+    inside : bool
+    """
+    x, y = pt[0], pt[1]
+    n = len(poly)
+    inside = False
+    j = n - 1
+    for i in range(n):
+        xi, yi = poly[i, 0], poly[i, 1]
+        xj, yj = poly[j, 0], poly[j, 1]
+        if ((yi > y) != (yj > y)) and (
+            x < (xj - xi) * (y - yi) / max(yj - yi, 1e-16) + xi
+        ):
+            inside = not inside
+        j = i
+    return inside
+
+
+def find_cell_containing_point(mesh: MeshData, point: Array) -> int:
+    """
+    Locate the element index containing a given point.
+
+    Uses ray-casting on each element; falls back to nearest centroid.
+
+    Parameters
+    ----------
+    mesh : MeshData
+    point : ndarray of shape (2,)
+        Point coordinates.
+
+    Returns
+    -------
+    cell_idx : int
+        Index of the element containing the point.
+    """
+    pt = np.asarray(point, dtype=float).reshape(-1)
+    for iel, ids in enumerate(mesh.elem):
+        poly = mesh.node[np.array(ids, dtype=int)]
+        if point_in_polygon(pt, poly):
+            return iel
+    # Fallback: nearest centroid
+    d2 = np.sum((mesh.centroid - pt.reshape(1, 2)) ** 2, axis=1)
+    return int(np.argmin(d2))
+
+
+# ---------------------------------------------------------------------------
+# Permeability random field generator (Perlin-like)
+# ---------------------------------------------------------------------------
+
+def make_perlin_like_field_sampler(
+    L: float = 1.0,
+    grid_res: int = 128,
+    value_range: Tuple[float, float] = (1.0, 1000.0),
+    octaves: int = 8,
+    base_sigma_factor: float = 12.0,
+    seed: int = 42,
+) -> Callable[[Array], Array]:
+    """
+    Build a spatially-coherent random permeability field sampler.
+
+    Uses multi-octave Gaussian-smoothed noise to mimic geological
+    heterogeneity.  The resulting callable accepts (n, 2) spatial
+    coordinates and returns (n,) permeability multiplier values.
+
+    Parameters
+    ----------
+    L : float
+        Domain size [0, L]².
+    grid_res : int
+        Number of grid cells per dimension for the random field.
+    value_range : tuple (low, high)
+        Range of output values.
+    octaves : int
+        Number of frequency octaves.
+    base_sigma_factor : float
+        Gaussian smoothing sigma for the finest octave (in grid cells).
+    seed : int
+        Random seed for reproducibility.
+
+    Returns
+    -------
+    sampler : callable
+        Function (n, 2) → (n,) returning permeability multipliers.
+    """
+    from scipy.ndimage import gaussian_filter
+    from scipy.interpolate import RegularGridInterpolator
+
+    rng = np.random.RandomState(seed)
+    v_low, v_high = value_range
+    x_lin = np.linspace(0.0, L, grid_res)
+    y_lin = np.linspace(0.0, L, grid_res)
+    field = np.zeros((grid_res, grid_res), dtype=float)
+
+    amp = 1.0
+    sigma = base_sigma_factor
+    for o in range(octaves):
+        raw = rng.uniform(0.0, 1.0, size=(grid_res, grid_res))
+        raw = (raw - 0.5) * 2.0  # zero-mean
+        smoothed = gaussian_filter(raw, sigma=sigma, mode="wrap")
+        std = float(np.std(smoothed))
+        if std > 1e-14:
+            smoothed /= std
+        field += amp * smoothed
+        amp *= 0.5
+        sigma *= 0.5
+
+    # Normalise to value_range
+    f_min = float(np.min(field))
+    f_max = float(np.max(field))
+    if f_max - f_min > 1e-14:
+        field = v_low + (v_high - v_low) * (field - f_min) / (f_max - f_min)
+    else:
+        field[:] = 0.5 * (v_low + v_high)
+
+    interp = RegularGridInterpolator(
+        (x_lin, y_lin),
+        field,
+        bounds_error=False,
+        fill_value=None,
+    )
+
+    def sampler(pts: Array) -> Array:
+        pts2 = np.atleast_2d(pts)
+        return np.asarray(interp(pts2), dtype=float).reshape(-1)
+
+    return sampler
 
 
 # ============================================================================

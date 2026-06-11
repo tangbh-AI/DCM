@@ -239,3 +239,197 @@ def plot_multiple_solutions(X: np.ndarray, Y: np.ndarray,
 
     plt.tight_layout()
     plt.show()
+
+
+# ---------------------------------------------------------------------------
+# VEM-specific visualisation helpers
+# ---------------------------------------------------------------------------
+
+def plot_permeability_velocity(
+    mesh,
+    pde,
+    darcy,
+    output_dir: str,
+    title: str = "Permeability & Velocity",
+    figsize=(12, 9),
+) -> str:
+    """
+    Plot permeability pseudocolor with velocity quiver overlay.
+
+    Parameters
+    ----------
+    mesh : MeshData
+        Polygon mesh.
+    pde : ProblemData or object with K_fun, point_source_strengths.
+    darcy : DarcyResult
+        Darcy solution.
+    output_dir : str
+        Directory to save the image.
+    title : str
+        Plot title.
+    figsize : tuple
+        Figure size.
+
+    Returns
+    -------
+    path : str
+        File path of the saved image.
+    """
+    import os, matplotlib.tri as tri
+
+    os.makedirs(output_dir, exist_ok=True)
+
+    # Convert quads to triangles if needed (Triangulation requires (N,3))
+    elem_arr = np.asarray(mesh.elem)
+    if elem_arr.shape[1] == 4:
+        # Split each quad [a,b,c,d] into two triangles [a,b,c] and [a,c,d]
+        tris = np.vstack([
+            elem_arr[:, [0, 1, 2]],
+            elem_arr[:, [0, 2, 3]],
+        ])
+    else:
+        tris = elem_arr
+
+    # Evaluate K_xx on mesh nodes from cell values
+    k_vals = np.zeros(mesh.node.shape[0])
+    k_counts = np.zeros(mesh.node.shape[0], dtype=int)
+    for iel, ids in enumerate(mesh.elem):
+        ids_arr = np.array(ids, dtype=int)
+        poly = mesh.node[ids_arr]
+        kk = np.asarray(pde.K_fun(poly), dtype=float)
+        if kk.ndim == 3:
+            k_local = kk[:, 0, 0]
+        elif kk.ndim == 2 and kk.shape[1] == 2:
+            k_local = kk[:, 0]
+        else:
+            k_local = kk.reshape(-1)
+        for j, vid in enumerate(ids_arr):
+            k_vals[vid] += float(k_local[min(j, len(k_local) - 1)])
+            k_counts[vid] += 1
+    mask = k_counts > 0
+    k_vals[mask] /= k_counts[mask]
+
+    # Velocity at cell centers
+    try:
+        from ..fem.mvem_solver import projected_velocity_at_cell_centers
+        u_cell = projected_velocity_at_cell_centers(darcy)
+    except (ImportError, AttributeError):
+        u_cell = np.zeros((len(mesh.elem), 2))
+
+    fig, ax = plt.subplots(1, 1, figsize=figsize)
+
+    triang = tri.Triangulation(mesh.node[:, 0], mesh.node[:, 1], tris)
+    tcf = ax.tripcolor(triang, k_vals, shading="flat", cmap="jet")
+    plt.colorbar(tcf, ax=ax, label="K_xx")
+
+    q = ax.quiver(
+        mesh.centroid[:, 0], mesh.centroid[:, 1],
+        u_cell[:, 0], u_cell[:, 1],
+        color="white", alpha=0.7,
+        scale=1.0, scale_units="xy",
+    )
+    ax.quiverkey(q, 0.9, 1.02, 0.01, r"0.01 m/s", labelpos="E")
+
+    L_domain = getattr(pde, "L", 1.0)
+    xc = np.linspace(0, L_domain, 200)
+    yc = 0.5 + 0.1 * np.sin(10.0 * xc)
+    ax.plot(xc, yc, "w--", linewidth=0.8, alpha=0.6, label="channel center")
+
+    if getattr(pde, "point_source_strengths", None):
+        for (sx, sy), val in pde.point_source_strengths.items():
+            marker = "r*" if val > 0 else "bo"
+            ms = 12 if val > 0 else 10
+            ax.plot(sx, sy, marker, markersize=ms, markeredgecolor="k")
+
+    ax.set_xlim(0, L_domain)
+    ax.set_ylim(0, L_domain)
+    ax.set_aspect("equal")
+    ax.set_title(title)
+
+    plt.tight_layout()
+    path = os.path.join(output_dir, "permeability_velocity.png")
+    fig.savefig(path, dpi=200)
+    plt.close(fig)
+    return path
+
+
+def plot_concentration_frame(
+    mesh,
+    C,
+    t: float,
+    step: int,
+    output_dir: str,
+    pde=None,
+    title=None,
+    figsize=(8, 7),
+) -> str:
+    """
+    Plot a single concentration field frame (tripcolor).
+
+    Parameters
+    ----------
+    mesh : MeshData
+    C : ndarray of shape (NN,)
+        Nodal concentration values.
+    t : float
+        Current simulation time.
+    step : int
+        Current time step number.
+    output_dir : str
+        Directory to save the image.
+    pde : ProblemData or None
+        Optional PDE data for channel centreline and point sources.
+    title : str or None
+        Custom title.
+    figsize : tuple
+        Figure size.
+
+    Returns
+    -------
+    path : str
+        File path of the saved image.
+    """
+    import os, matplotlib.tri as tri
+
+    os.makedirs(output_dir, exist_ok=True)
+
+    # Convert quads to triangles if needed
+    elem_arr = np.asarray(mesh.elem)
+    if elem_arr.shape[1] == 4:
+        tris = np.vstack([
+            elem_arr[:, [0, 1, 2]],
+            elem_arr[:, [0, 2, 3]],
+        ])
+    else:
+        tris = elem_arr
+
+    fig, ax = plt.subplots(1, 1, figsize=figsize)
+
+    triang = tri.Triangulation(mesh.node[:, 0], mesh.node[:, 1], tris)
+    tcf = ax.tripcolor(triang, C, shading="flat", cmap="jet",
+                       vmin=0.0, vmax=1.0)
+    plt.colorbar(tcf, ax=ax, label="c")
+
+    L_domain = getattr(pde, "L", 1.0) if pde is not None else 1.0
+    xc = np.linspace(0, L_domain, 200)
+    yc = 0.5 + 0.1 * np.sin(10.0 * xc)
+    ax.plot(xc, yc, "k--", linewidth=0.6, alpha=0.5)
+
+    if pde is not None and getattr(pde, "point_source_strengths", None):
+        for (sx, sy), val in pde.point_source_strengths.items():
+            marker = "r*" if val > 0 else "bo"
+            ms = 10 if val > 0 else 8
+            ax.plot(sx, sy, marker, markersize=ms, markeredgecolor="k")
+
+    ax.set_xlim(0, L_domain)
+    ax.set_ylim(0, L_domain)
+    ax.set_aspect("equal")
+    if title is None:
+        title = f"Concentration  t = {t:.4f}  (step {step})"
+    ax.set_title(title)
+
+    plt.tight_layout()
+    path = os.path.join(output_dir, f"C_step_{step:05d}.png")
+    fig.savefig(path, dpi=150)
+    plt.close(fig)
+    return path
