@@ -933,7 +933,7 @@ def plot_permeability_velocity(mesh: MeshData, pde: ProblemData, darcy: DarcyRes
 
 
 def solve_transport_characteristic_vem(mesh: MeshData, pde: ProblemData, darcy: DarcyResult,
-                                       T_end: float = 0.8, dt_cfl: float = 0.4,
+                                       T_end: float = 0.8, dt: float = 0.01,
                                        every_vis: int = 10,
                                        output_dir: str = "outputs_channel_mvem/frames",
                                        viscosity_update_every: int = 20) -> Dict[str, object]:
@@ -963,13 +963,11 @@ def solve_transport_characteristic_vem(mesh: MeshData, pde: ProblemData, darcy: 
         vel = cell_center_sampler(mesh, u_cell)
 
     # nsteps = max(1, int(math.ceil(T_end / dt0)))
-    dt = 0.01  # fixed small time step for point source problem
     nsteps = max(1, int(math.ceil(T_end / dt)))
 
     # Pre‑compute diffusion operator M and K, and set up linear system for implicit Euler
     A = pde.phi * scalar.M + dt * scalar.K
     solve_free = factorized(A.tocsc())  # no Dirichlet nodes → factorize the whole matrix
-    free_nodes = np.arange(mesh.node.shape[0])  # all nodes are free
 
     # Point source location for concentration: (0.0, 0.5)
     source_point = np.array([0.0, 0.5])
@@ -1033,7 +1031,7 @@ def run_experiment(n: int = 64,
                    output_dir: str = "outputs_point_source",
                    d_m: float = 1e-4,
                    phi: float = 0.1,
-                   dt_cfl: float = 0.4,
+                   dt: float = 0.01,
                    mu_resident: float = 1.0,
                    mu_injected: float = 0.2,
                    viscosity_update_every: int = 10,
@@ -1074,7 +1072,7 @@ def run_experiment(n: int = 64,
 
     print("Solving tracer transport...")
     trans = solve_transport_characteristic_vem(
-        mesh, pde, darcy, T_end=T_end, dt_cfl=dt_cfl,
+        mesh, pde, darcy, T_end=T_end, dt=dt,
         every_vis=every_vis, output_dir=frames_dir,
         viscosity_update_every=viscosity_update_every,
     )
@@ -1102,11 +1100,12 @@ def run_experiment(n: int = 64,
 if __name__ == "__main__":
     # Run the point‑source experiment with Perlin-like permeability field
     run_experiment(
-        n=128,          # grid resolution
-        T_end=6.0,      # simulation end time
+        n=100,          # grid resolution
+        T_end=6,      # simulation end time
         every_vis=10,   # save concentration plots every 10 steps
         output_dir="random_k_point_source_results",
         d_m=1e-4,
+        dt=0.01,
         phi=1,
         mu_resident=0.6,
         mu_injected=1.2,
