@@ -24,6 +24,7 @@ from fealpy.vem import (
 )
 from fealpy.solver import spsolve as fealpy_spsolve
 
+os.environ["KMP_DUPLICATE_LIB_OK"] = "True"  # For macOS multiprocessing issues with OpenBLAS
 
 # ============================================================
 # 1. Configuration
@@ -43,10 +44,10 @@ class Config:
     D: float = 1e-2
     dt: float = 1e-2
     T_end: float = 1.0
-    epochs_init: int = 120000
-    epochs_adv: int = 80000
-    epochs_sync: int = 1000
-    lr_ncm: float = 1.5e-4
+    epochs_init: int = 1
+    epochs_adv: int = 1
+    epochs_sync: int = 1
+    lr_ncm: float = 3e-4
 
     # VEM parameters
     vem_order: int = 1
