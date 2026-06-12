@@ -872,7 +872,7 @@ def plot_concentration_frame(mesh: MeshData, C: Array, t: float, step: int,
                              overlay_channel: bool = True) -> str:
     os.makedirs(output_dir, exist_ok=True)
     fig, ax = plt.subplots(figsize=(6.0, 5.2))
-    tri = ax.tripcolor(mesh.node[:, 0], mesh.node[:, 1], C, shading="gouraud",
+    tri = ax.tricontourf(mesh.node[:, 0], mesh.node[:, 1], C, levels=15,
                        vmin=0.0, vmax=1.0, cmap="viridis")
     cb = fig.colorbar(tri, ax=ax)
     cb.set_label("Injected-fluid concentration")
@@ -1100,8 +1100,8 @@ def run_experiment(n: int = 64,
 if __name__ == "__main__":
     # Run the point‑source experiment with Perlin-like permeability field
     run_experiment(
-        n=100,          # grid resolution
-        T_end=6,      # simulation end time
+        n=128,          # grid resolution
+        T_end=5,      # simulation end time
         every_vis=10,   # save concentration plots every 10 steps
         output_dir="random_k_point_source_results",
         d_m=1e-4,
