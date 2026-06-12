@@ -8,4 +8,5 @@ Run with:
     python -m model.examples.example_transport
     python -m model.examples.example_convergence
     python -m model.examples.example_triangular_mesh
+    python -m model.examples.example_point_source_miscible
 """

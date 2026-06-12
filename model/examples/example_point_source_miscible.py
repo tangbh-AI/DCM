@@ -34,6 +34,13 @@ from typing import Callable, Dict, Optional, Tuple
 
 import numpy as np
 
+os.environ["KMP_DUPLICATE_LIB_OK"] = "True"  # for macOS + matplotlib
+
+# Make the model package importable when running this file as a script
+sys.path.insert(
+    0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
+)
+
 # ---------------------------------------------------------------------------
 # Import everything from the model library
 # ---------------------------------------------------------------------------

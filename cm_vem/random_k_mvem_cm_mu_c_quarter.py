@@ -854,7 +854,7 @@ def nodal_interpolator(node: Array, values: Array) -> Callable[[Array], Array]:
 
 def assemble_scalar_load(mesh: MeshData, source: Callable[[Array], Array]) -> Array:
     F = np.zeros(mesh.node.shape[0])
-    for iel, ids in enumerate(mesh.elem):
+    for _, ids in enumerate(mesh.elem):
         poly = mesh.node[np.array(ids, dtype=int)]
         val = float(integral_polygon(lambda pts: source(pts), poly))
         for i in ids:
@@ -1100,7 +1100,7 @@ def run_experiment(n: int = 64,
 if __name__ == "__main__":
     # Run the point‑source experiment with Perlin-like permeability field
     run_experiment(
-        n=100,          # grid resolution
+        n=128,          # grid resolution
         T_end=6,      # simulation end time
         every_vis=10,   # save concentration plots every 10 steps
         output_dir="random_k_point_source_results",
@@ -1111,8 +1111,8 @@ if __name__ == "__main__":
         mu_injected=1.2,
         viscosity_update_every=10,
         # Perlin-like noise parameters
-        perm_noise_grid_res=160,
-        perm_noise_octaves=50,
+        perm_noise_grid_res=150,
+        perm_noise_octaves=60,
         perm_noise_base_sigma=50.0,
         perm_noise_seed=42,
     )
