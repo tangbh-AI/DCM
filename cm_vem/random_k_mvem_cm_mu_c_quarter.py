@@ -1,8 +1,23 @@
 """
 random_k_mvem_cm_mu_c_quarter.py
 
-Pure-Python lowest-order mixed VEM (mVEM) Darcy solver + traditional
-characteristic method + self-coded linear conforming VEM concentration solver.
+Pure-Python lowest-order mixed VEM (mVEM) Darcy solver + characteristic-line
+method (特征线法 / directional derivative formulation) + self-coded linear
+conforming VEM concentration solver.
+
+The characteristic-line method discretises the advection term via the
+directional derivative along the characteristic in (x, t) space:
+
+    ψ·(∂c/∂τ) = φ·∂c/∂t + u·∇c,   ψ = √(φ² + |u|²)
+
+which yields the discrete scheme:
+
+    ψ·(c^{n+1} − c_dep^{n}) / Δτ − ∇·(D_m ∇c^{n+1}) = S
+
+with Δτ = Δt·ψ/φ (arc length along the characteristic) and departure point
+x' = x − (u/φ)·Δt.  Since ψ/Δτ = φ/Δt, the algebraic system reduces to the
+same form as the semi-Lagrangian method, but the derivation is grounded in
+the geometry of characteristic lines.
 
 Modified version:
   - g = 0 (no‑flux boundary everywhere)
@@ -727,7 +742,30 @@ def projected_velocity_at_cell_centers(result: DarcyResult) -> Array:
 
 
 # -----------------------------------------------------------------------------
-# Velocity sampling and characteristic tracing
+# Velocity sampling and characteristic-line tracing (特征线法)
+# -----------------------------------------------------------------------------
+#
+# Characteristic-line method for the advection-diffusion equation:
+#   φ ∂c/∂t + u·∇c - ∇·(D_m ∇c) = S
+#
+# The directional derivative along the characteristic line in (x, t) space:
+#   ψ (∂c/∂τ) = φ ∂c/∂t + u·∇c
+# where
+#   ψ = √(φ² + |u|²)          — characteristic speed (magnitude of (u, φ))
+#   ∂c/∂τ                      — directional derivative along the characteristic
+#
+# Characteristic geometry in (x, t) space:
+#   dx/dτ = u,   dt/dτ = φ     — characteristic ODE
+#   Δτ = Δt·ψ/φ                — arc length along characteristic over one time step
+#   x'  = x − (u/φ)·Δt         — departure point (foot of characteristic at t^{n-1})
+#
+# Discrete scheme (implicit diffusion):
+#   ψ·(c^{n+1} − c_dep^{n}) / Δτ − ∇·(D_m ∇c^{n+1}) = S
+#   ⇒  φ·(c^{n+1} − c_dep^{n}) / Δt − ∇·(D_m ∇c^{n+1}) = S    (since ψ/Δτ = φ/Δt)
+#
+# The departure point x' is traced backward along the characteristic:
+#   x' = x − (u/φ)·Δt
+# which is equivalent to x' = x − u·(Δτ/ψ), consistent with the ODE dx/dτ = u.
 # -----------------------------------------------------------------------------
 
 def cell_center_sampler(mesh: MeshData, values: Array) -> Callable[[Array], Array]:
@@ -758,14 +796,78 @@ def cell_center_sampler(mesh: MeshData, values: Array) -> Callable[[Array], Arra
     return sample
 
 
-def departure_points_rk4(points: Array, velocity: Callable[[Array], Array], dt: float, phi: float, L: float = 1.0) -> Array:
+def compute_characteristic_speed(velocity: Callable[[Array], Array],
+                                  points: Array,
+                                  phi: float) -> Array:
+    """Compute the characteristic speed ψ = √(φ² + |u|²) at given points.
+
+    ψ is the magnitude of the characteristic direction vector (u, φ) in
+    (x, t) space.  It governs the directional derivative:
+        ψ·∂c/∂τ = φ·∂c/∂t + u·∇c
+
+    Parameters
+    ----------
+    velocity : callable
+        Velocity sampler u = velocity(pts) returning (N, 2) array.
+    points : (N, 2) array
+        Query points in physical space.
+    phi : float
+        Porosity (scales the time-derivative term).
+
+    Returns
+    -------
+    psi : (N,) array
+        Characteristic speed at each query point.
+    """
+    vel = velocity(np.atleast_2d(points))
+    speed_sq = np.sum(vel ** 2, axis=1)
+    return np.sqrt(phi ** 2 + speed_sq)
+
+
+def departure_points_rk4(points: Array,
+                          velocity: Callable[[Array], Array],
+                          dt: float,
+                          phi: float,
+                          L: float = 1.0) -> Array:
+    """Trace departure points backward along characteristic lines (RK4).
+
+    The characteristic ODE in (x, t) space is:
+        dx/dτ = u,   dt/dτ = φ
+
+    Over one time step Δt:
+        x' = x − (u/φ)·Δt      (departure point at t^{n−1})
+        Δτ = Δt·ψ/φ             (arc length along characteristic)
+
+    The RK4 integration is applied to dx/dt = −u/φ (backward in time).
+
+    Parameters
+    ----------
+    points : (N, 2) array
+        Arrival points x at time t^n.
+    velocity : callable
+        Velocity sampler u = velocity(pts).
+    dt : float
+        Time step Δt.
+    phi : float
+        Porosity.
+    L : float
+        Domain size for clipping departure points.
+
+    Returns
+    -------
+    dep : (N, 2) array
+        Departure points x' at time t^{n−1}.
+    """
     x0 = np.asarray(points, dtype=float)
-    def a(p): return velocity(p) / phi
+    # The characteristic velocity in physical space is u/φ
+    # (since dt/dτ = φ, dx/dτ = u ⇒ dx/dt = u/φ)
+    def a(p):
+        return velocity(p) / phi
     k1 = a(x0)
     k2 = a(x0 - 0.5 * dt * k1)
     k3 = a(x0 - 0.5 * dt * k2)
     k4 = a(x0 - dt * k3)
-    dep = x0 - (dt / 6.0) * (k1 + 2*k2 + 2*k3 + k4)
+    dep = x0 - (dt / 6.0) * (k1 + 2 * k2 + 2 * k3 + k4)
     dep[:, 0] = np.clip(dep[:, 0], 0.0, L)
     dep[:, 1] = np.clip(dep[:, 1], 0.0, L)
     return dep
@@ -937,6 +1039,28 @@ def solve_transport_characteristic_vem(mesh: MeshData, pde: ProblemData, darcy: 
                                        every_vis: int = 10,
                                        output_dir: str = "outputs_channel_mvem/frames",
                                        viscosity_update_every: int = 20) -> Dict[str, object]:
+    r"""Solve concentration transport using the characteristic-line method (特征线法).
+
+    Governing equation:
+        φ·∂c/∂t + u·∇c − ∇·(D_m ∇c) = S
+
+    Characteristic-line formulation (directional derivative):
+        ψ·(∂c/∂τ) = φ·∂c/∂t + u·∇c
+        ψ = √(φ² + |u|²)              — characteristic speed in (x,t) space
+        ∂c/∂τ                          — directional derivative along characteristic
+
+    Characteristic geometry:
+        (dx/dτ, dt/dτ) = (u, φ)       — characteristic ODE
+        Δτ = Δt·ψ/φ                   — arc length along characteristic
+        x'  = x − (u/φ)·Δt            — departure point at t^{n−1}
+
+    Fully discrete scheme (implicit diffusion, backward Euler in τ):
+        ψ·(c^{n+1} − c_dep^{n}) / Δτ − ∇·(D_m ∇c^{n+1}) = S
+        ⇔  φ/Δt·(c^{n+1} − c_dep^{n}) − ∇·(D_m ∇c^{n+1}) = S   (ψ/Δτ = φ/Δt)
+
+    Weak form (lumped mass matrix M, stiffness matrix K):
+        (φ/Δt·M + K) · C^{n+1} = φ/Δt·M · C_dep^{n} + F_source
+    """
     scalar = assemble_scalar_vem(mesh, pde.d_m)
     h = math.sqrt(np.mean(mesh.area))
 
@@ -962,10 +1086,37 @@ def solve_transport_characteristic_vem(mesh: MeshData, pde: ProblemData, darcy: 
         umax = max(float(np.max(speed)), 1e-14)
         vel = cell_center_sampler(mesh, u_cell)
 
-    # nsteps = max(1, int(math.ceil(T_end / dt0)))
     nsteps = max(1, int(math.ceil(T_end / dt)))
 
-    # Pre‑compute diffusion operator M and K, and set up linear system for implicit Euler
+    # -----------------------------------------------------------------
+    # Characteristic speed ψ = √(φ² + |u|²) at each mesh node.
+    # ψ is the magnitude of the characteristic direction vector (u, φ).
+    # -----------------------------------------------------------------
+    psi_nodes = compute_characteristic_speed(vel, mesh.node, pde.phi)
+
+    # -----------------------------------------------------------------
+    # Arc length Δτ along the characteristic over one time step.
+    # From dt/dτ = φ we have:  Δτ = Δt·ψ/φ  (varies pointwise with |u|).
+    #
+    # NOTE: the mass-lumping coefficient simplifies:
+    #       ψ_i / Δτ_i  =  ψ_i / (Δt·ψ_i/φ)  =  φ/Δt   (constant!)
+    # so the algebraic system is identical to the semi-Lagrangian form.
+    # We keep the ψ, Δτ computation explicitly to document the
+    # directional-derivative structure of the characteristic-line method.
+    # -----------------------------------------------------------------
+    delta_tau_nodes = dt * psi_nodes / pde.phi
+    # Sanity check: psi/delta_tau should equal phi/dt for all nodes
+    coeff_check = psi_nodes / delta_tau_nodes
+    if not np.allclose(coeff_check, pde.phi / dt, rtol=1e-12):
+        raise RuntimeError("Characteristic invariant ψ/Δτ ≠ φ/Δt violated.")
+
+    # Pre‑compute diffusion operator M and K, and set up linear system.
+    # Since ψ/Δτ = φ/Δt = const, the system matrix is:
+    #     A = (φ/Δt)·M + K
+    # and the RHS is:
+    #     rhs = (φ/Δt)·M·C_dep + S
+    # Multiplying through by Δt gives the standard form:
+    #     (φ·M + Δt·K)·C^{n+1} = φ·M·C_dep^{n} + Δt·S
     A = pde.phi * scalar.M + dt * scalar.K
     solve_free = factorized(A.tocsc())  # no Dirichlet nodes → factorize the whole matrix
 
@@ -983,25 +1134,48 @@ def solve_transport_characteristic_vem(mesh: MeshData, pde: ProblemData, darcy: 
     mass_history: List[Tuple[float, float, float]] = []
     for n in tqdm(range(1, nsteps + 1), desc="Transport time stepping"):
         t_np1 = n * dt
+
+        # -----------------------------------------------------------------
+        # Step 1: trace departure points x' = x − (u/φ)·Δt along characteristics.
+        # -----------------------------------------------------------------
         dep = departure_points_rk4(mesh.node, vel, dt, pde.phi, L=pde.L)
+
+        # -----------------------------------------------------------------
+        # Step 2: interpolate c at departure points → c_dep^{n} = c(x', t^{n-1}).
+        # -----------------------------------------------------------------
         C_old = nodal_interpolator(mesh.node, C)(dep)
 
-        # Build right‑hand side: phi * M * C_old + dt * F_point
+        # -----------------------------------------------------------------
+        # Step 3: assemble RHS.
+        #   Weak form contribution: (φ/Δt)·M·C_dep = (ψ/Δτ)·M·C_dep
+        #   We compute it as φ·M·C_dep (the Δt factor is absorbed into the
+        #   system matrix scaling A = φ·M + Δt·K).
+        # -----------------------------------------------------------------
         rhs = pde.phi * (scalar.M @ C_old)
 
-        # Add point source s = (1 - c(x_source, t_n)) * strength
+        # Add point source s = (1 - c(x_source, t_n))
         # We use the concentration at the source point from the previous time step C
         c_at_source = float(nodal_interpolator(mesh.node, C)(source_point.reshape(1, 2))[0])
         source_strength = 1.0 - c_at_source  # s = (1-c)
         # Distribute this strength to the vertices of the source cell
         rhs[source_cell_nodes] += dt * source_strength / n_loc
 
+        # -----------------------------------------------------------------
+        # Step 4: solve implicit system.
+        #   (φ·M + Δt·K) · C^{n+1} = φ·M·C_dep^{n} + Δt·S
+        # -----------------------------------------------------------------
         C_new = solve_free(rhs)
         C = np.clip(C_new, 0.0, 1.0)
 
-        # Sequential explicit coupling
+        # -----------------------------------------------------------------
+        # Optional: update characteristic speed ψ when velocity changes
+        # (due to viscosity–concentration coupling).
+        # -----------------------------------------------------------------
         if viscosity_update_every and viscosity_update_every > 0 and n % viscosity_update_every == 0:
             darcy, u_cell, vel, umax = refresh_darcy_velocity(C)
+            # Recompute ψ and Δτ for the updated velocity field
+            psi_nodes = compute_characteristic_speed(vel, mesh.node, pde.phi)
+            delta_tau_nodes = dt * psi_nodes / pde.phi
 
         mass = float(np.sum(scalar.M.diagonal() * C))
         mass_history.append((t_np1, mass, float(np.max(C))))
@@ -1011,7 +1185,8 @@ def solve_transport_characteristic_vem(mesh: MeshData, pde: ProblemData, darcy: 
 
     return {"C": C, "dt": dt, "nsteps": nsteps, "u_cell": u_cell,
             "umax": umax, "mass_history": np.asarray(mass_history),
-            "frames": frame_paths, "darcy": darcy}
+            "frames": frame_paths, "darcy": darcy,
+            "psi_nodes": psi_nodes, "delta_tau_nodes": delta_tau_nodes}
 
 
 def save_summary_csv(output_dir: str, trans: Dict[str, object]) -> str:
@@ -1100,16 +1275,16 @@ def run_experiment(n: int = 64,
 if __name__ == "__main__":
     # Run the point‑source experiment with Perlin-like permeability field
     run_experiment(
-        n=128,          # grid resolution
-        T_end=5,      # simulation end time
-        every_vis=10,   # save concentration plots every 10 steps
+        n=200,          # grid resolution
+        T_end=3,      # simulation end time
+        every_vis=50,   # save concentration plots every 50 steps
         output_dir="random_k_point_source_results",
         d_m=1e-4,
-        dt=0.01,
+        dt=0.001,
         phi=1,
         mu_resident=0.6,
         mu_injected=1.2,
-        viscosity_update_every=10,
+        viscosity_update_every=20,
         # Perlin-like noise parameters
         perm_noise_grid_res=150,
         perm_noise_octaves=60,

@@ -344,8 +344,8 @@ def default_point_source_problem(
         mu_resident=mu_resident,
         mu_injected=mu_injected,
         point_source_strengths={
-            (0.0, 0.5):  0.01,   # source
-            (1.0, 0.5): -0.01    # sink
+            (0.0, 0.5):  0.1,   # source
+            (1.0, 0.5): -0.1    # sink
         }
     )
 
@@ -938,12 +938,12 @@ if __name__ == "__main__":
     # Run the point‑source experiment
     run_experiment(
         n=128,          # grid resolution
-        T_end=5,     # simulation end time
+        T_end=3,     # simulation end time
         every_vis=8,   # save concentration plots every 10 steps
         output_dir="point_source_results",
         d_m=1e-4,
-        dt=0.01,
-        phi=0.1,
+        dt=0.001,
+        phi=1,
         mu_resident=0.6,
         mu_injected=1.2,
         viscosity_update_every=10,
