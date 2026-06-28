@@ -1680,7 +1680,7 @@ if __name__ == "__main__":
     run_dcm_experiment(
         n=128,
         T_end=2,
-        every_vis=100,
+        every_vis=50,
         output_dir="random_k_mvem_dcm_mu_c_quarter_results",
         d_m=1e-4,
         phi=1.0,
@@ -1693,7 +1693,7 @@ if __name__ == "__main__":
         perm_noise_octaves=60,
         perm_noise_base_sigma=50.0,
         perm_noise_seed=42,
-        pinn_hidden_dim=128,
+        pinn_hidden_dim=96,
         pinn_activation="tanh",
         pinn_lr=2e-4,
         pinn_epochs_init=30000,
