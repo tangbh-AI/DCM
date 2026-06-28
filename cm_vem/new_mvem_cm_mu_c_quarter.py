@@ -938,8 +938,8 @@ if __name__ == "__main__":
     # Run the point‑source experiment
     run_experiment(
         n=128,          # grid resolution
-        T_end=5,     # simulation end time
-        every_vis=8,   # save concentration plots every 10 steps
+        T_end=3,     # simulation end time
+        every_vis=10,   # save concentration plots every 10 steps
         output_dir="point_source_results",
         d_m=1e-4,
         dt=0.01,

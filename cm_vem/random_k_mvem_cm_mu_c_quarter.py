@@ -1100,7 +1100,7 @@ def run_experiment(n: int = 64,
 if __name__ == "__main__":
     # Run the point‑source experiment with Perlin-like permeability field
     run_experiment(
-        n=128,          # grid resolution
+        n=200,          # grid resolution
         T_end=5,      # simulation end time
         every_vis=10,   # save concentration plots every 10 steps
         output_dir="random_k_point_source_results",
