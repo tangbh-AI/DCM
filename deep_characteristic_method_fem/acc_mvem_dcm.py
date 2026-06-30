@@ -1,5 +1,5 @@
 """
-random_k_mvem_dcm_mu_c_quarter.py  (Numba-accelerated)
+random_k_mvem_dcm_mu_c_quarter.py  (Numba-accelerated, GPU-optimized PINN)
 
 Pure-Python mixed VEM Darcy + DCM/PINN characteristic + scalar VEM concentration
 for the random-K quarter five-spot miscible displacement problem.
@@ -9,6 +9,11 @@ Accelerations:
 - Vectorised Dunavant quadrature inside JIT functions.
 - Simplified I2 matrix update (no large matrix-matrix products).
 - Scalar VEM local assembly also JIT-compiled.
+- PINN training accelerated via:
+  * torch.autocast (AMP)
+  * torch.compile (PyTorch 2.0+)
+  * cudnn.benchmark = True
+  * float32_matmul_precision = 'high'
 
 Dependencies: numpy, scipy, matplotlib, torch, numba, tqdm (optional: joblib)
 """
@@ -63,13 +68,31 @@ except ImportError:
         return lambda f: f
     prange = range
 
+# ---------------------------------------------------------------------------
+# GPU / PyTorch optimizations
+# ---------------------------------------------------------------------------
 device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
 print(f"Using device: {device}")
 print(f"Numba available: {NUMBA_OK}")
 
-Array = np.ndarray
-os.environ["KMP_DUPLICATE_LIB_OK"] = "TRUE"  # Allow multiple OpenMP runtimes (for Numba + PyTorch)
+# Enable cuDNN auto-tuner
+if torch.cuda.is_available():
+    torch.backends.cudnn.benchmark = True
+    # Use TensorFloat32 for matmul where applicable
+    torch.set_float32_matmul_precision('high')
+    print("cuDNN benchmark and TF32 matmul enabled.")
 
+# Optional: use torch.compile if available (PyTorch 2.0+)
+try:
+    TORCH_COMPILE_AVAILABLE = hasattr(torch, 'compile')
+except Exception:
+    TORCH_COMPILE_AVAILABLE = False
+print(f"torch.compile available: {TORCH_COMPILE_AVAILABLE}")
+
+# ---------------------------------------------------------------------------
+Array = np.ndarray
+
+os.environ["KMP_DUPLICATE_LIB_OK"] = "TRUE"  # Allow multiple OpenMP runtimes (if needed)
 # =============================================================================
 # 1. Quadrature constants (Dunavant 7-point)
 # =============================================================================
@@ -209,12 +232,11 @@ def _compute_D_and_I2(poly, xK, yK, hK, K):
         ma = _scaled_m_eval(pa.reshape(1,2), xK, yK, hK)[0]
         mb = _scaled_m_eval(pb.reshape(1,2), xK, yK, hK)[0]
         me = _scaled_m_eval(pe.reshape(1,2), xK, yK, hK)[0]
-        # I2[:, j] and I2[:, n+j] simplified from Simpson-like quadrature
         I2[:, j] += (ma + 4.0*me + mb) / 6.0
         I2[:, n+j] += -ma + mb
     return D, I2, Ne
 
-# Fallback pure-Python versions (used when Numba is unavailable)
+# Fallback pure-Python versions
 def _integrate_scaled_m_py(poly, xK, yK, hK):
     A, c = _poly_area_centroid.py_func(poly)
     if A < 0:
@@ -283,7 +305,7 @@ def integral_polygon(fun, poly):
     return np.asarray(out).squeeze()
 
 # =============================================================================
-# 4. Mesh construction (unchanged)
+# 4. Mesh construction
 # =============================================================================
 def make_quad_mesh(nx, ny, L=1.0):
     nodes = []
@@ -362,7 +384,7 @@ def build_mesh_data(node, elem):
     )
 
 # =============================================================================
-# 5. Point-in-polygon (unchanged)
+# 5. Point-in-polygon
 # =============================================================================
 def point_in_polygon(pt, poly):
     x, y = pt[0], pt[1]
@@ -386,7 +408,7 @@ def find_cell_containing_point(mesh, point):
     return int(np.argmin(dists))
 
 # =============================================================================
-# 6. Permeability field (unchanged, computationally light)
+# 6. Permeability field
 # =============================================================================
 def make_perlin_like_field_sampler(L=1.0, grid_res=128, value_range=(1.0, 1000.0),
                                    octaves=3, base_sigma_factor=6.0, seed=42):
@@ -442,7 +464,7 @@ def viscosity_from_concentration(c, mu_resident=0.9, mu_injected=1.2):
     return inv_quarter_mix ** (-4.0)
 
 # =============================================================================
-# 7. Problem data (unchanged)
+# 7. Problem data
 # =============================================================================
 @dataclass
 class ProblemData:
@@ -656,7 +678,7 @@ def projected_velocity_at_cell_centers(result):
     return vel
 
 # =============================================================================
-# 9. Velocity samplers and characteristic tracing (unchanged)
+# 9. Velocity samplers and characteristic tracing
 # =============================================================================
 def cell_center_sampler(mesh, values):
     centers = mesh.centroid
@@ -784,7 +806,7 @@ def assemble_scalar_load(mesh, source):
     return F
 
 # =============================================================================
-# 11. Grid utilities (unchanged)
+# 11. Grid utilities
 # =============================================================================
 def grid_values_from_points(points, values, N, L):
     points = np.asarray(points)
@@ -816,7 +838,7 @@ def sample_grid_bilinear(field, points, L):
     return vals.reshape(original_shape)
 
 # =============================================================================
-# 12. Visualization functions (unchanged)
+# 12. Visualization functions
 # =============================================================================
 def plot_concentration_frame(mesh, C, t, step, output_dir, pde, overlay_channel=True, tag=""):
     os.makedirs(output_dir, exist_ok=True)
@@ -886,7 +908,7 @@ def plot_permeability_velocity(mesh, pde, darcy, output_dir):
     return path
 
 # =============================================================================
-# 13. PINN Concentration Network (unchanged)
+# 13. PINN Concentration Network (with GPU optimizations)
 # =============================================================================
 class PINNConcentrationNet(nn.Module):
     def __init__(self, hidden_dim=64, activation="tanh", seed=42):
@@ -899,19 +921,33 @@ class PINNConcentrationNet(nn.Module):
             nn.Linear(hidden_dim, hidden_dim), act(),
             nn.Linear(hidden_dim, 1), nn.Sigmoid(),
         )
+
     def forward(self, x):
         return self.net(x)
 
-def _train_pinn_network(net, optimizer, pts_t, target, epochs, verbose=False):
+def _train_pinn_network(net, optimizer, pts_t, target, epochs, scaler=None, verbose=False):
+    """
+    Train PINN with optional AMP (automatic mixed precision).
+    If scaler is provided, uses GradScaler for mixed precision.
+    """
     net.train()
     loss_fn = nn.MSELoss()
     final_loss = 0.0
-    for epoch in range(epochs):
+    use_amp = scaler is not None
+    for _ in range(epochs):
         optimizer.zero_grad()
-        pred = net(pts_t)
-        loss = loss_fn(pred, target)
-        loss.backward()
-        optimizer.step()
+        if use_amp:
+            with torch.autocast(device_type=device.type, dtype=torch.float16):
+                pred = net(pts_t)
+                loss = loss_fn(pred, target)
+            scaler.scale(loss).backward()
+            scaler.step(optimizer)
+            scaler.update()
+        else:
+            pred = net(pts_t)
+            loss = loss_fn(pred, target)
+            loss.backward()
+            optimizer.step()
         final_loss = float(loss.item())
     return final_loss
 
@@ -926,12 +962,13 @@ def predict_numpy(net, pts):
         return out.cpu().numpy().astype(np.float64).reshape(-1)
 
 # =============================================================================
-# 14. Transport solvers: DCM and CM (unchanged, using accelerated assembly)
+# 14. Transport solvers: DCM and CM
 # =============================================================================
 def solve_transport_dcm_vem(mesh, pde, darcy, T_end, dt, every_vis, output_dir,
                             viscosity_update_every, net_c, optimizer_c,
                             epochs_ncm=10000, epochs_sync=100,
-                            source_point=np.array([0.0, 0.5])):
+                            source_point=np.array([0.0, 0.5]),
+                            use_amp=False):
     scalar = assemble_scalar_vem(mesh, pde.d_m)
 
     def refresh_darcy_velocity(net):
@@ -960,6 +997,9 @@ def solve_transport_dcm_vem(mesh, pde, darcy, T_end, dt, every_vis, output_dir,
     dof_pts = mesh.node.copy()
     dof_pts_t = _to_torch(dof_pts)
 
+    # Create GradScaler for AMP if requested
+    scaler = torch.cuda.amp.GradScaler() if (use_amp and device.type == 'cuda') else None
+
     frame_paths = []
     C_init = predict_numpy(net_c, dof_pts).reshape(-1)
     if every_vis and every_vis > 0:
@@ -974,13 +1014,13 @@ def solve_transport_dcm_vem(mesh, pde, darcy, T_end, dt, every_vis, output_dir,
             param.requires_grad = False
         C_target_np = predict_numpy(net_c_frozen, dep).reshape(-1,1)
         C_target_t = torch.from_numpy(C_target_np.astype(np.float32)).to(device)
-        _train_pinn_network(net_c, optimizer_c, dof_pts_t, C_target_t, epochs_ncm)
+        _train_pinn_network(net_c, optimizer_c, dof_pts_t, C_target_t, epochs_ncm, scaler)
         C_char_dof = predict_numpy(net_c, dof_pts).reshape(-1)
         rhs = pde.phi * (scalar.M @ C_char_dof)
         rhs[source_cell_nodes] += dt / n_loc
         C_new = solve_free(rhs)
         C_dof = torch.from_numpy(C_new.astype(np.float32).reshape(-1,1)).to(device)
-        _train_pinn_network(net_c, optimizer_c, dof_pts_t, C_dof, epochs_sync)
+        _train_pinn_network(net_c, optimizer_c, dof_pts_t, C_dof, epochs_sync, scaler)
         if viscosity_update_every and viscosity_update_every > 0 and n % viscosity_update_every == 0:
             darcy, u_cell, vel, umax = refresh_darcy_velocity(net_c)
         mass = float(np.sum(scalar.M.diagonal() * C_new))
@@ -1050,7 +1090,7 @@ def solve_transport_characteristic_vem(mesh, pde, darcy, T_end=0.8, dt=0.01,
             "frames": frame_paths, "darcy": darcy}
 
 # =============================================================================
-# 15. Error metrics and summaries (unchanged)
+# 15. Error metrics and summaries
 # =============================================================================
 def compute_dcm_cm_error(c_dcm_dof, c_cm_dof, M_mass, phi):
     diff = c_dcm_dof - c_cm_dof
@@ -1106,7 +1146,7 @@ def save_summary_csv(output_dir, trans, tag=""):
     return path
 
 # =============================================================================
-# 16. Main experiment runner
+# 16. Main experiment runner (with optimization flags)
 # =============================================================================
 def run_dcm_experiment(n=128, T_end=5.0, every_vis=50, output_dir="dcm_quarter_five_spot_results",
                        d_m=1e-4, phi=1.0, dt=0.001, mu_resident=0.6, mu_injected=1.2,
@@ -1115,7 +1155,9 @@ def run_dcm_experiment(n=128, T_end=5.0, every_vis=50, output_dir="dcm_quarter_f
                        perm_noise_seed=42,
                        pinn_hidden_dim=64, pinn_activation="tanh", pinn_lr=1e-3,
                        pinn_epochs_init=50000, pinn_epochs_ncm=10000, pinn_epochs_sync=100,
-                       run_traditional_cm=True):
+                       run_traditional_cm=True,
+                       use_amp=True,           # Enable AMP
+                       use_compile=True):      # Enable torch.compile if available
     os.makedirs(output_dir, exist_ok=True)
     dcm_frames_dir = os.path.join(output_dir, "frames_dcm")
     cm_frames_dir = os.path.join(output_dir, "frames_cm")
@@ -1137,6 +1179,8 @@ def run_dcm_experiment(n=128, T_end=5.0, every_vis=50, output_dir="dcm_quarter_f
     mesh = build_mesh_data(node, elem)
     print(f"Mesh: {n}x{n} = {len(mesh.elem)} elements, {mesh.node.shape[0]} nodes")
     print(f"Time: T_end={T_end}, dt={dt}, steps={max(1, int(math.ceil(T_end/dt)))}")
+    print(f"AMP enabled: {use_amp and device.type=='cuda'}")
+    print(f"torch.compile enabled: {use_compile and TORCH_COMPILE_AVAILABLE}")
 
     print("\n[Stage 1] Initial Darcy flow (c=0)")
     C0 = pde_dcm.c_initial(mesh.node)
@@ -1149,16 +1193,29 @@ def run_dcm_experiment(n=128, T_end=5.0, every_vis=50, output_dir="dcm_quarter_f
     print("\n[Stage 2] Initializing PINN concentration network")
     dof_pts = mesh.node.copy()
     net_c = PINNConcentrationNet(hidden_dim=pinn_hidden_dim, activation=pinn_activation, seed=perm_noise_seed).to(device)
+
+    # Apply torch.compile if requested
+    if use_compile and TORCH_COMPILE_AVAILABLE:
+        try:
+            net_c = torch.compile(net_c)
+            print("  torch.compile applied to PINN.")
+        except Exception as e:
+            print(f"  torch.compile failed ({e}), using eager mode.")
+
     optimizer_c = optim.Adam(net_c.parameters(), lr=pinn_lr)
     dof_pts_t = _to_torch(dof_pts)
     C0_t = torch.zeros((dof_pts.shape[0],1), dtype=torch.float32).to(device)
-    _train_pinn_network(net_c, optimizer_c, dof_pts_t, C0_t, pinn_epochs_init)
+
+    # Use AMP scaler for initial training if enabled
+    init_scaler = torch.cuda.amp.GradScaler() if (use_amp and device.type == 'cuda') else None
+    _train_pinn_network(net_c, optimizer_c, dof_pts_t, C0_t, pinn_epochs_init, init_scaler)
     print("  Initial network trained.")
 
     print("\n[Stage 3] DCM transport solver")
     result_dcm = solve_transport_dcm_vem(mesh, pde_dcm, darcy_initial, T_end, dt, every_vis,
                                          dcm_frames_dir, viscosity_update_every, net_c, optimizer_c,
-                                         epochs_ncm=pinn_epochs_ncm, epochs_sync=pinn_epochs_sync)
+                                         epochs_ncm=pinn_epochs_ncm, epochs_sync=pinn_epochs_sync,
+                                         use_amp=use_amp)
     csv_dcm = save_summary_csv(output_dir, result_dcm, tag="dcm")
 
     result_cm = None
@@ -1198,12 +1255,14 @@ if __name__ == "__main__":
     run_dcm_experiment(
         n=128, T_end=2, every_vis=50,
         output_dir="random_k_mvem_dcm_mu_c_quarter_results",
-        d_m=1e-4, phi=1.0, dt=0.1,
+        d_m=1e-4, phi=1.0, dt=0.001,
         mu_resident=0.6, mu_injected=1.2,
         viscosity_update_every=50, error_every=50,
         perm_noise_grid_res=150, perm_noise_octaves=60,
         perm_noise_base_sigma=50.0, perm_noise_seed=42,
         pinn_hidden_dim=96, pinn_activation="tanh", pinn_lr=2e-4,
-        pinn_epochs_init=30, pinn_epochs_ncm=20, pinn_epochs_sync=300,
+        pinn_epochs_init=30000, pinn_epochs_ncm=20000, pinn_epochs_sync=300,
         run_traditional_cm=True,
+        use_amp=True,          # 打开混合精度
+        use_compile=False,      # 尝试使用 torch.compile
     )
