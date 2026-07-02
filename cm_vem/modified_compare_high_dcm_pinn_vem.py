@@ -2,12 +2,12 @@ from __future__ import annotations
 
 import os
 import math
-import argparse
 from types import SimpleNamespace
 from dataclasses import dataclass
 from typing import Callable, Dict, List, Tuple, Optional
 
 import numpy as np
+from tqdm import tqdm
 from scipy.sparse import coo_matrix, csr_matrix, bmat, lil_matrix
 from scipy.sparse.linalg import spsolve
 try:
@@ -557,7 +557,7 @@ class SubNet(nn.Module):
 
 
 class MultiScalePINN(nn.Module):
-    def __init__(self, scales=(1.0, 2.0, 5.0, 10.0), width: int = 16, feat: int = 16):
+    def __init__(self, scales=(1.0, 4.0, 16.0, 100.0), width: int = 32, feat: int = 32):
         super().__init__()
         self.subnets = nn.ModuleList([SubNet(k, width=width, feat=feat) for k in scales])
         self.combiner = nn.Sequential(
@@ -678,30 +678,36 @@ def train_multiscale_pinn(
                 "mean": float(loss_mean.detach().cpu())}
         return loss, info
 
-    for ep in range(1, epochs + 1):
+    pbar = tqdm(range(1, epochs + 1), desc="[PINN Adam]", unit="ep", ncols=120)
+    for ep in pbar:
         opt.zero_grad()
         loss, info = closure_loss()
         loss.backward()
         opt.step()
         if print_every > 0 and (ep % print_every == 0 or ep == 1 or ep == epochs):
-            print(f"[PINN Adam] epoch={ep:6d}/{epochs}, loss={loss.item():.3e}, "
-                  f"pde={info['pde']:.3e}, bc_uv={info['bc_uv']:.3e}, bc_p={info['bc_p']:.3e}")
+            pbar.write(f"[PINN Adam] epoch={ep:6d}/{epochs}, loss={loss.item():.3e}, "
+                       f"pde={info['pde']:.3e}, bc_uv={info['bc_uv']:.3e}, bc_p={info['bc_p']:.3e}")
+        pbar.set_postfix({"loss": f"{loss.item():.3e}", "pde": f"{info['pde']:.3e}"})
 
     if lbfgs_steps > 0:
         lbfgs = optim.LBFGS(net.parameters(), max_iter=lbfgs_steps, tolerance_grad=1e-10,
                             tolerance_change=1e-12, line_search_fn="strong_wolfe")
         counter = {"n": 0}
+        pbar_lbfgs = tqdm(total=lbfgs_steps, desc="[PINN LBFGS]", unit="it", ncols=120)
 
         def lbfgs_closure():
             lbfgs.zero_grad()
             loss, info = closure_loss()
             loss.backward()
             counter["n"] += 1
+            pbar_lbfgs.update(1)
+            pbar_lbfgs.set_postfix({"loss": f"{loss.item():.3e}", "pde": f"{info['pde']:.3e}"})
             if print_every > 0 and counter["n"] % print_every == 0:
-                print(f"[PINN LBFGS] iter={counter['n']:6d}/{lbfgs_steps}, loss={loss.item():.3e}, pde={info['pde']:.3e}")
+                pbar_lbfgs.write(f"[PINN LBFGS] iter={counter['n']:6d}/{lbfgs_steps}, loss={loss.item():.3e}, pde={info['pde']:.3e}")
             return loss
 
         lbfgs.step(lbfgs_closure)
+        pbar_lbfgs.close()
 
     return net
 
@@ -892,11 +898,10 @@ def fit_dcm_to_characteristic(
     dcm.train()
     opt = optim.Adam(dcm.parameters(), lr=lr)
     X = torch.tensor(nodes, dtype=torch.float32, device=device)
-    target_mean = float(np.mean(target))
-    target_std = float(np.std(target) + 1e-12)
-    Y = torch.tensor(((target - target_mean) / target_std).reshape(-1, 1), dtype=torch.float32, device=device)
+    Y = torch.tensor(target.reshape(-1, 1), dtype=torch.float32, device=device)
     n = X.shape[0]
-    for _ in range(epochs):
+    pbar = tqdm(range(epochs), desc="[DCM fit]", unit="ep", ncols=120)
+    for _ in pbar:
         if batch_size >= n:
             xb, yb = X, Y
         else:
@@ -907,12 +912,13 @@ def fit_dcm_to_characteristic(
         loss = torch.mean((pred - yb) ** 2)
         loss.backward()
         opt.step()
+        pbar.set_postfix({"loss": f"{loss.item():.3e}"})
     dcm.eval()
     outs = []
     with torch.no_grad():
         for i in range(0, n, batch_size):
             outs.append(dcm(X[i:i+batch_size]).detach().cpu().numpy().reshape(-1))
-    return target_mean + target_std * np.concatenate(outs)
+    return np.concatenate(outs)
 
 
 def solve_transport_dcm_vem(
@@ -923,17 +929,26 @@ def solve_transport_dcm_vem(
     dt: float,
     dcm_epochs: int,
     dcm_lr: float,
+    adv_epochs: int,
+    adv_lr: float,
+    sys_epochs: int,
+    sys_lr: float,
     device: torch.device,
     label: str = "method",
 ) -> Dict[str, object]:
-    """Solve transport with a user-specified fixed time step dt.
+    """Solve transport with DCM + VEM using a fixed time step dt.
 
-    Uses a neural network to represent the concentration at each time level.
-    The network is trained without spatial interpolation by minimising
-        || c_net(x) - c_prev(X_d(x)) ||^2
-    on mesh nodes, where c_prev is the network from the previous time step.
-    After the convection step, diffusion is handled by the VEM solver.
+    Deep Characteristic Method (DCM) with three training phases per step:
+      A. Convection training: fit net_c(x) to net_c_prev(X_d(x)) on mesh nodes,
+         where X_d(x) are departure points traced back along characteristics.
+      B. VEM diffusion + source solve to obtain c^{n+1}.
+      C. Sync training: fine-tune net_c to match the post-diffusion result,
+         keeping a single continuous network across all time steps.
+
+    Reference: dcm_fem_vem_for_darcy.py (Stages 3–4).
     """
+
+    import copy
 
     if T_end <= 0:
         raise ValueError("T_end must be positive.")
@@ -943,55 +958,98 @@ def solve_transport_dcm_vem(
     scalar = assemble_scalar_vem(mesh, pde.d_m)
     nsteps = max(1, int(math.ceil(T_end / dt)))
 
-    # --- initial condition: train a network to represent c(0) on nodes ---
+    # --- Phase 0: initial condition training (fit net_c to c(0) on nodes) ---
     C0_exact = pde.c_exact(mesh.node, 0.0)
-    net_prev = DCMNet(width=64).to(device)
-    _ = fit_dcm_to_characteristic(net_prev, mesh.node, C0_exact,
+    net_c = DCMNet(width=64).to(device)
+    _ = fit_dcm_to_characteristic(net_c, mesh.node, C0_exact,
                                   epochs=dcm_epochs, lr=dcm_lr, device=device)
-    # net_prev now represents the concentration at t=0
+    # net_c now represents the concentration at t=0; it will be reused and
+    # continuously updated across all time steps (no re-initialisation).
 
-    C = C0_exact.copy()   # nodal values, will be overwritten each step
+    C = C0_exact.copy()   # nodal values, overwritten each step
     t_old = 0.0
     actual_steps: List[float] = []
+    batch_size = 65536
 
-    for n in range(1, nsteps + 1):
+    pbar = tqdm(range(1, nsteps + 1), desc=f"[{label} DCM+VEM]", unit="step", ncols=140)
+    for n in pbar:
         step_dt = min(dt, T_end - t_old)
         if step_dt <= 0:
             break
         t_np1 = t_old + step_dt
 
-        # 1. departure points of mesh nodes
+        # ================================================================
+        # A.  CONVECTION TRAINING  (特征线对流训练)
+        #     Deep-copy the current network, trace departure points,
+        #     then train net_c so that  net_c(x) ≈ net_c_prev(X_d(x)).
+        # ================================================================
+        net_c_prev = copy.deepcopy(net_c).to(device)
+        net_c_prev.eval()
+        for p in net_c_prev.parameters():
+            p.requires_grad = False
+
         dep = departure_points_rk4(mesh.node, velocity, step_dt, pde.phi, L=1.0)
 
-        # 2. evaluate previous network at departure points  ->  c^n(X_d(x))
-        net_prev.eval()
+        # Evaluate frozen previous network at departure points → target C_char
         with torch.no_grad():
             dep_tensor = torch.tensor(dep, dtype=torch.float32, device=device)
-            # batch evaluation in case of very large meshes
-            C_char = []
-            batch_size = 65536
+            C_char_chunks = []
             for i in range(0, dep_tensor.shape[0], batch_size):
-                batch = dep_tensor[i:i+batch_size]
-                C_char.append(net_prev(batch).detach().cpu().numpy().reshape(-1))
-            C_char = np.concatenate(C_char)
+                C_char_chunks.append(
+                    net_c_prev(dep_tensor[i:i + batch_size]).detach().cpu().numpy().reshape(-1)
+                )
+            C_char = np.concatenate(C_char_chunks)
 
-        # 3. diffusion step (VEM)
-        A = pde.phi * scalar.M + step_dt * scalar.K
+        # Train net_c on mesh nodes to reproduce the characteristic values
+        loss_adv_value = None
+        if adv_epochs > 0:
+            _ = fit_dcm_to_characteristic(net_c, mesh.node, C_char,
+                                          epochs=adv_epochs, lr=adv_lr, device=device)
+            # After this, net_c(mesh.node) ≈ c^n(X_d(x)) — the convected field
+
+        # Evaluate the (now convected) network at mesh nodes for diffusion RHS
+        net_c.eval()
+        with torch.no_grad():
+            node_tensor = torch.tensor(mesh.node, dtype=torch.float32, device=device)
+            C_star_chunks = []
+            for i in range(0, node_tensor.shape[0], batch_size):
+                C_star_chunks.append(
+                    net_c(node_tensor[i:i + batch_size]).detach().cpu().numpy().reshape(-1)
+                )
+            C_star = np.concatenate(C_star_chunks)
+
+        # ================================================================
+        # B.  VEM DIFFUSION + SOURCE SOLVE  (VEM求解扩散+源项)
+        # ================================================================
+        A_mat = pde.phi * scalar.M + step_dt * scalar.K
         F = assemble_scalar_load(mesh, lambda pts, tt=t_np1: pde.c_source(pts, tt))
-        rhs = pde.phi * (scalar.M @ C_char) + step_dt * F
-        C = spsolve(A, rhs)
+        rhs = pde.phi * (scalar.M @ C_star) + step_dt * F
+        C = spsolve(A_mat, rhs)
 
-        # 4. train a new network to represent c^{n+1} (the result after diffusion)
-        net_new = DCMNet(width=64).to(device)
-        _ = fit_dcm_to_characteristic(net_new, mesh.node, C,
-                                      epochs=dcm_epochs, lr=dcm_lr, device=device)
-        net_prev = net_new   # for the next time step
+        # ================================================================
+        # C.  SYNC TRAINING  (同步训练：将VEM结果回归到网络)
+        #     Fine-tune the SAME net_c to match the post-diffusion result.
+        # ================================================================
+        loss_sync_value = None
+        if sys_epochs > 0:
+            _ = fit_dcm_to_characteristic(net_c, mesh.node, C,
+                                          epochs=sys_epochs, lr=sys_lr, device=device)
 
         actual_steps.append(step_dt)
         t_old = t_np1
 
+        # compute current concentration error vs exact solution
+        Cex_cur = pde.c_exact(mesh.node, t_np1)
+        err_cur = C - Cex_cur
+        L2_cur = math.sqrt(max(float(err_cur @ (scalar.M @ err_cur)), 0.0))
+        relL2_cur = L2_cur / math.sqrt(max(float(Cex_cur @ (scalar.M @ Cex_cur)), 1e-30))
+        Linf_cur = float(np.max(np.abs(err_cur)))
+
+        pbar.set_postfix({"L2": f"{L2_cur:.3e}", "Linf": f"{Linf_cur:.3e}"})
+
         if n == 1 or n == nsteps or n % max(1, nsteps // 5) == 0:
-            print(f"[{label} DCM+VEM] step={n:4d}/{nsteps}, t={t_np1:.4e}, dt={step_dt:.4e}")
+            pbar.write(f"[{label} DCM+VEM] step={n:4d}/{nsteps}, t={t_np1:.4e}, dt={step_dt:.4e}, "
+                       f"L2={L2_cur:.4e}, relL2={relL2_cur:.4e}, Linf={Linf_cur:.4e}")
 
     # final errors
     Cex = pde.c_exact(mesh.node, T_end)
@@ -1100,8 +1158,12 @@ def main(config: Optional[Dict[str, object]] = None):
         "pressure_bc_weight": 1.0,
         "lbfgs_steps": 0,
 
-        "dcm_epochs": 80,
-        "dcm_lr": 1e-3,
+        "dcm_epochs": 10000,
+        "dcm_lr": 5e-4,
+        "adv_epochs": 2000,
+        "adv_lr": 5e-4,
+        "sys_epochs": 200,
+        "sys_lr": 1e-3,
 
         "seed": 1234,
         "outdir": "outputs_high_contrast_darcy_dcm_vem",
@@ -1157,6 +1219,8 @@ def main(config: Optional[Dict[str, object]] = None):
     pinn_trans = solve_transport_dcm_vem(
         mesh=mesh, pde=pde, velocity=pinn_vel, T_end=float(args.T),
         dt=float(args.dt), dcm_epochs=int(args.dcm_epochs), dcm_lr=float(args.dcm_lr),
+        adv_epochs=int(args.adv_epochs), adv_lr=float(args.adv_lr),
+        sys_epochs=int(args.sys_epochs), sys_lr=float(args.sys_lr),
         device=device, label="PINN"
     )
 
@@ -1175,6 +1239,8 @@ def main(config: Optional[Dict[str, object]] = None):
     mvem_trans = solve_transport_dcm_vem(
         mesh=mesh, pde=pde, velocity=mvem_vel, T_end=float(args.T),
         dt=float(args.dt), dcm_epochs=int(args.dcm_epochs), dcm_lr=float(args.dcm_lr),
+        adv_epochs=int(args.adv_epochs), adv_lr=float(args.adv_lr),
+        sys_epochs=int(args.sys_epochs), sys_lr=float(args.sys_lr),
         device=device, label="mVEM"
     )
 
@@ -1212,28 +1278,32 @@ def main(config: Optional[Dict[str, object]] = None):
 USER_CONFIG: Dict[str, object] = {
     # ---- 网格与物理参数 ----
     "mesh": 128,                 # 结构四边形网格：mesh x mesh
-    "T": 2.0,                  # 终止时间
-    "dt": 1.0e-1,              # 固定时间步长，可直接修改
+    "T": 1.0,                  # 终止时间
+    "dt": 1.0e-2,              # 固定时间步长，可直接修改
     "K_diag": (1.0, 10000.0),  # 渗透率张量 K = diag(Kx, Ky)
     "phi": 1.0,                # 孔隙度
     "dm": 5e-3,                # 分子扩散系数
-    "amp_c": 0.2,              # 浓度精确解振幅
+    "amp_c": 1,              # 浓度精确解振幅
 
     # ---- PINN Darcy 参数 ----
-    "pinn_epochs": 15,        # PINN Adam 训练轮数
+    "pinn_epochs": 30000,        # PINN Adam 训练轮数
     "pinn_lr": 2e-4,           # PINN Adam 学习率
-    "num_f": 10000,             # PINN 内部配置点数量
-    "num_bc": 2000,            # PINN 边界点数量
+    "num_f": 20000,             # PINN 内部配置点数量
+    "num_bc": 4000,            # PINN 边界点数量
     "adaptive_pinn": False,    # 是否启用自适应采样
     "pressure_bc_weight": 1.0, # 压力边界监督权重
     "lbfgs_steps": 0,          # Adam 后是否追加 LBFGS 步数，0 表示不追加
 
     # ---- DCM + VEM 浓度求解参数 ----
-    "dcm_epochs": 20,          # 每个时间步 DCM 拟合训练轮数；0 表示直接插值
-    "dcm_lr": 1e-3,            # DCM 学习率
+    "dcm_epochs": 50000,          # 初始条件预训练轮数 (Phase 0: IC fit)
+    "dcm_lr": 2e-4,            # 初始条件预训练学习率
+    "adv_epochs": 25000,         # 每步对流训练轮数 (Phase A: convection training)
+    "adv_lr": 3e-4,            # 对流训练学习率
+    "sys_epochs": 800,          # 每步同步训练轮数 (Phase C: sync after VEM diffusion)
+    "sys_lr": 5e-4,             # 同步训练学习率
 
     # ---- 运行与输出参数 ----
-    "seed": 1234,              # 随机种子
+    "seed": 42,              # 随机种子
     "outdir": "outputs_high_contrast_darcy_dcm_vem",
     "device": "auto",          # "auto" / "cpu" / "cuda"
     "torch_threads": 1,        # CPU torch 线程数
