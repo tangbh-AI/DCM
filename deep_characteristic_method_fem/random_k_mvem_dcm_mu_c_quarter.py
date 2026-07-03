@@ -1050,6 +1050,7 @@ class PINNConcentrationNet(nn.Module):
             nn.Linear(2, hidden_dim), act(),
             nn.Linear(hidden_dim, hidden_dim), act(),
             nn.Linear(hidden_dim, hidden_dim), act(),
+            nn.Linear(hidden_dim, hidden_dim), act(),
             nn.Linear(hidden_dim, 1), nn.Sigmoid(),
         )
 
@@ -1678,7 +1679,7 @@ def run_dcm_experiment(
 if __name__ == "__main__":
     # Run with default parameters — edit these directly to customise.
     run_dcm_experiment(
-        n=128,
+        n=64,
         T_end=2,
         every_vis=50,
         output_dir="random_k_mvem_dcm_mu_c_quarter_results",
@@ -1687,17 +1688,17 @@ if __name__ == "__main__":
         dt=0.001,
         mu_resident=0.6,
         mu_injected=1.2,
-        viscosity_update_every=50,
-        error_every=50,
+        viscosity_update_every=20,
+        error_every=20,
         perm_noise_grid_res=150,
         perm_noise_octaves=60,
         perm_noise_base_sigma=50.0,
         perm_noise_seed=42,
-        pinn_hidden_dim=96,
+        pinn_hidden_dim=50,
         pinn_activation="tanh",
-        pinn_lr=2e-4,
-        pinn_epochs_init=30000,
-        pinn_epochs_ncm=20000,
-        pinn_epochs_sync=300,
+        pinn_lr=1e-4,
+        pinn_epochs_init=50000,
+        pinn_epochs_ncm=30000,
+        pinn_epochs_sync=500,
         run_traditional_cm=True,
     )
