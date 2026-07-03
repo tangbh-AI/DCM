@@ -27,8 +27,17 @@ except Exception:
 import matplotlib.pyplot as plt
 from tqdm.auto import tqdm
 from scipy.sparse import lil_matrix, csr_matrix, coo_matrix, bmat
-from scipy.sparse.linalg import spsolve
 from scipy.linalg import cho_factor, cho_solve
+
+# Prefer PARDISO (Intel MKL) over SuperLU for large sparse solves — 2-5x faster
+try:
+    import pypardiso
+    _SPARSE_SOLVER = "pardiso"
+    def _spsolve(A, b):
+        return pypardiso.spsolve(A, b)
+except ImportError:
+    from scipy.sparse.linalg import spsolve as _spsolve
+    _SPARSE_SOLVER = "superlu"
 
 from fealpy.mesh import QuadrangleMesh, PolygonMesh
 from fealpy.functionspace import ConformingScalarVESpace2d
@@ -552,7 +561,7 @@ class MixedDarcyVEMSolver:
             self.source_vec,
             np.array([0.0], dtype=float),
         ])
-        sol = spsolve(system, rhs)
+        sol = _spsolve(system, rhs)
         flux_free = sol[:self.num_free_edges]
         p_cell = sol[self.num_free_edges:self.num_free_edges + self.num_cells]
 
@@ -656,7 +665,7 @@ class VEMCharacteristicDiffusionSolver:
     def step(self, c_char_dof, source_fun):
         F = assemble_vem_source_vector(self.space, source_fun, q=self.source_quad_order)
         rhs = self.porosity * (self.M @ c_char_dof.reshape(-1)) + self.dt * F
-        return spsolve(self.A_base, rhs)
+        return _spsolve(self.A_base, rhs)
 
 
 # ============================================================
@@ -823,7 +832,7 @@ class Q1FEMCharacteristicSolver:
 
         F = self.assemble_source_vector(source_current)
         rhs = self.porosity * (self.M @ c_char_vec) + self.dt * F
-        c_new_vec = spsolve(self.A, rhs)
+        c_new_vec = _spsolve(self.A, rhs)
         c_new_grid = c_new_vec.reshape(self.N, self.N)
         return c_new_grid, c_char_grid
 
@@ -1241,6 +1250,7 @@ def run_simulation(cfg: Config):
     """
     os.makedirs(cfg.output_dir, exist_ok=True)
     np.random.seed(cfg.seed)
+    print(f"  Sparse solver: {_SPARSE_SOLVER}")
 
     L = cfg.L
     N = cfg.N
