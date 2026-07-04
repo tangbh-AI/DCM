@@ -1,14 +1,15 @@
 """
 Experiment D: Mesh and Time-Step Sensitivity (Paper §4.4.D)
 
-Sub-experiments (each independently skippable):
-  D1. Coarser mesh:  N = 64
-  D2. Baseline mesh: N = 128
-  D3. Finer mesh:    N = 256  (high memory!)
-  D4. Larger dt:     dt = 5e-3
-  D5. Reduced MLP training epochs
+Each sub-experiment varies ONE parameter from the canonical baseline.
+  D1. Coarser mesh:  N = 64      (baseline: N=128)
+  D2. Baseline mesh: N = 128     (canonical baseline)
+  D3. Finer mesh:    N = 256     (high memory!)
+  D4. Larger dt:     dt = 5e-3   (baseline: dt=1e-3)
+  D5. Reduced MLP training epochs (N=64, T=0.5 — reduced scale)
 
-All (except D5) use: model_type="elm", sync_enabled=True, use_rk4=True
+All (except D5) use: model_type="elm", sync_enabled=True, use_rk4=True,
+which are the baseline values.
 
 Resumption: Each sub-experiment checks its own output directory for completion.
 The summary JSON is saved incrementally after each sub-experiment finishes.
@@ -19,109 +20,86 @@ import sys
 import json
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-
-from common import Config, run_simulation, check_completed
+from common import baseline_config, run_simulation
 
 
 SUMMARY_PATH = "outputs/experiment_d_summary.json"
-ALL_KEYS = ["N64", "N128", "N256", "dt5e-3", "reduced_mlp"]
 
 
 def _is_sub_completed(output_dir):
     """Check if a sub-experiment has finished by looking for error_history.csv."""
-    csv_path = os.path.join(output_dir, "error_history.csv")
-    return os.path.exists(csv_path)
+    return os.path.exists(os.path.join(output_dir, "error_history.csv"))
 
 
 def main():
     results = _load_existing_results()
     os.makedirs("outputs", exist_ok=True)
 
-    # --- D1: N=64 ---
+    # --- D1: N=64 (only N differs from baseline) ---
     if "N64" not in results or not _is_sub_completed("outputs/exp_d_N64"):
         print("\n" + "=" * 80)
         print("EXPERIMENT D1: Coarser Mesh (N=64)")
         print("=" * 80)
-        cfg = Config()
-        cfg.N = 64; cfg.T_end = 1.0; cfg.dt = 1e-3
-        cfg.model_type = "elm"; cfg.sync_enabled = True; cfg.use_rk4 = True
-        cfg.vis_every = 500; cfg.error_every = 20
-        cfg.output_dir = "outputs/exp_d_N64"
-        cfg.compare_reference = True; cfg.save_figures = True
+        cfg = baseline_config(N=64, output_dir="outputs/exp_d_N64")
         res = run_simulation(cfg)
-        results["N64"] = _extract_summary(res)
+        results["N64"] = _extract(res)
         _save_incremental(results)
     else:
         print("[SKIP] D1 (N=64) already completed.")
 
-    # --- D2: N=128 (baseline) ---
+    # --- D2: N=128 (canonical baseline) ---
     if "N128" not in results or not _is_sub_completed("outputs/exp_d_N128"):
         print("\n" + "=" * 80)
-        print("EXPERIMENT D2: Baseline Mesh (N=128)")
+        print("EXPERIMENT D2: Baseline Mesh (N=128) — canonical baseline")
         print("=" * 80)
-        cfg = Config()
-        cfg.N = 128; cfg.T_end = 1.0; cfg.dt = 1e-3
-        cfg.model_type = "elm"; cfg.sync_enabled = True; cfg.use_rk4 = True
-        cfg.vis_every = 500; cfg.error_every = 20
-        cfg.output_dir = "outputs/exp_d_N128"
-        cfg.compare_reference = True; cfg.save_figures = True
+        cfg = baseline_config(output_dir="outputs/exp_d_N128")
         res = run_simulation(cfg)
-        results["N128"] = _extract_summary(res)
+        results["N128"] = _extract(res)
         _save_incremental(results)
     else:
         print("[SKIP] D2 (N=128) already completed.")
 
-    # --- D3: N=256 (high memory!) ---
+    # --- D3: N=256 (only N differs) ---
     if "N256" not in results or not _is_sub_completed("outputs/exp_d_N256"):
         print("\n" + "=" * 80)
         print("EXPERIMENT D3: Finer Mesh (N=256) — HIGH MEMORY")
         print("=" * 80)
-        cfg = Config()
-        cfg.N = 256; cfg.T_end = 1.0; cfg.dt = 1e-3
-        cfg.model_type = "elm"; cfg.sync_enabled = True; cfg.use_rk4 = True
-        cfg.vis_every = 500; cfg.error_every = 20
-        cfg.output_dir = "outputs/exp_d_N256"
-        cfg.compare_reference = True; cfg.save_figures = True
+        cfg = baseline_config(N=256, output_dir="outputs/exp_d_N256")
         res = run_simulation(cfg)
-        results["N256"] = _extract_summary(res)
+        results["N256"] = _extract(res)
         _save_incremental(results)
     else:
         print("[SKIP] D3 (N=256) already completed.")
 
-    # --- D4: dt=5e-3 ---
+    # --- D4: dt=5e-3 (only dt differs; proportionally fewer steps → adjusted vis/error) ---
     if "dt5e-3" not in results or not _is_sub_completed("outputs/exp_d_dt5e3"):
         print("\n" + "=" * 80)
         print("EXPERIMENT D4: Larger Time Step (dt=5e-3)")
         print("=" * 80)
-        cfg = Config()
-        cfg.N = 128; cfg.T_end = 1.0; cfg.dt = 5e-3
-        cfg.model_type = "elm"; cfg.sync_enabled = True; cfg.use_rk4 = True
-        cfg.vis_every = 100; cfg.error_every = 5
-        cfg.output_dir = "outputs/exp_d_dt5e3"
-        cfg.compare_reference = True; cfg.save_figures = True
+        cfg = baseline_config(dt=5e-3, vis_every=100, error_every=4,
+                              output_dir="outputs/exp_d_dt5e3")
         res = run_simulation(cfg)
-        results["dt5e-3"] = _extract_summary(res)
+        results["dt5e-3"] = _extract(res)
         _save_incremental(results)
     else:
         print("[SKIP] D4 (dt=5e-3) already completed.")
 
-    # --- D5: Reduced MLP training ---
+    # --- D5: Reduced MLP (reduced scale: N=64, T=0.5; only epochs differ from B_mlp) ---
     if "reduced_mlp" not in results or not _is_sub_completed("outputs/exp_d_reduced"):
         print("\n" + "=" * 80)
         print("EXPERIMENT D5: Reduced MLP Training Epochs")
         print("=" * 80)
-        cfg = Config()
-        cfg.N = 64; cfg.T_end = 0.5; cfg.dt = 1e-3
-        cfg.model_type = "mlp"; cfg.sync_enabled = True; cfg.use_rk4 = True
-        cfg.mlp_hidden_width = 128; cfg.mlp_depth = 4; cfg.mlp_lr = 5e-4
+        cfg = baseline_config(model_type="mlp", N=64, T_end=0.5,
+                              vis_every=250, error_every=10,
+                              output_dir="outputs/exp_d_reduced")
+        cfg.mlp_hidden_width = 128
+        cfg.mlp_depth = 4
+        cfg.mlp_lr = 5e-4
         cfg.mlp_epochs_init = 5000
         cfg.mlp_epochs_adv = 2000
         cfg.mlp_epochs_sync = 200
-        cfg.vis_every = 250; cfg.error_every = 10
-        cfg.output_dir = "outputs/exp_d_reduced"
-        cfg.compare_reference = True; cfg.save_figures = True
         res = run_simulation(cfg)
-        results["reduced_mlp"] = _extract_summary(res)
+        results["reduced_mlp"] = _extract(res)
         _save_incremental(results)
     else:
         print("[SKIP] D5 (reduced MLP) already completed.")
@@ -130,7 +108,7 @@ def main():
     return results
 
 
-def _extract_summary(res):
+def _extract(res):
     m = res["final_metrics"]
     return {
         "l2": m["l2"] if m else None,

@@ -23,7 +23,7 @@ import json
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-from common import Config, run_simulation, check_completed
+from common import baseline_config, run_simulation, check_completed
 
 
 SUMMARY_PATH = "outputs/experiment_a_summary.json"
@@ -43,42 +43,17 @@ def main():
     print("EXPERIMENT A1: Neural Synchronization ON (baseline)")
     print("=" * 80)
 
-    cfg_sync_on = Config()
-    cfg_sync_on.N = 128
-    cfg_sync_on.T_end = 1.0
-    cfg_sync_on.dt = 1e-3
-    cfg_sync_on.model_type = "elm"
-    cfg_sync_on.sync_enabled = True
-    cfg_sync_on.use_rk4 = True
-    cfg_sync_on.vis_every = 500
-    cfg_sync_on.error_every = 20
-    cfg_sync_on.output_dir = "outputs/exp_a_sync_on"
-    cfg_sync_on.compare_reference = True
-    cfg_sync_on.save_figures = True
-    cfg_sync_on.make_interactive_plots = False
-
+    cfg_sync_on = baseline_config(output_dir="outputs/exp_a_sync_on")
     res_on = run_simulation(cfg_sync_on)
     results["sync_on"] = _extract_summary(res_on)
     print(f"\nSync ON complete. Wall time: {res_on['wall_time']:.2f}s")
 
-    # --- Config A2: Sync OFF ---
+    # --- Config A2: Sync OFF (only sync_enabled differs) ---
     print("\n" + "=" * 80)
     print("EXPERIMENT A2: Neural Synchronization OFF")
     print("=" * 80)
 
-    cfg_sync_off = Config()
-    cfg_sync_off.N = 128
-    cfg_sync_off.T_end = 2.0
-    cfg_sync_off.dt = 1e-3
-    cfg_sync_off.model_type = "elm"
-    cfg_sync_off.sync_enabled = False  # <-- KEY: no synchronization
-    cfg_sync_off.use_rk4 = True
-    cfg_sync_off.vis_every = 50
-    cfg_sync_off.error_every = 20
-    cfg_sync_off.output_dir = "outputs/exp_a_sync_off"
-    cfg_sync_off.compare_reference = True
-    cfg_sync_off.save_figures = True
-    cfg_sync_off.make_interactive_plots = False
+    cfg_sync_off = baseline_config(sync_enabled=False, output_dir="outputs/exp_a_sync_off")
 
     res_off = run_simulation(cfg_sync_off)
     results["sync_off"] = _extract_summary(res_off)

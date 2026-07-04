@@ -18,7 +18,7 @@ import json
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-from common import Config, run_simulation, check_completed
+from common import baseline_config, run_simulation, check_completed
 
 
 SUMMARY_PATH = "outputs/experiment_c_summary.json"
@@ -38,40 +38,17 @@ def main():
     print("EXPERIMENT C1: RK4 Characteristic Tracing (baseline)")
     print("=" * 80)
 
-    cfg_rk4 = Config()
-    cfg_rk4.N = 128
-    cfg_rk4.T_end = 1.0
-    cfg_rk4.dt = 1e-3
-    cfg_rk4.model_type = "elm"
-    cfg_rk4.sync_enabled = True
-    cfg_rk4.use_rk4 = True
-    cfg_rk4.vis_every = 500
-    cfg_rk4.error_every = 20
-    cfg_rk4.output_dir = "outputs/exp_c_rk4"
-    cfg_rk4.compare_reference = True
-    cfg_rk4.save_figures = True
-
+    cfg_rk4 = baseline_config(output_dir="outputs/exp_c_rk4")
     res_rk4 = run_simulation(cfg_rk4)
     results["rk4"] = _extract_summary(res_rk4)
     print(f"\nRK4 complete. Wall time: {res_rk4['wall_time']:.2f}s")
 
-    # --- Config C2: First-order Euler ---
+    # --- Config C2: First-order Euler (only use_rk4 differs) ---
     print("\n" + "=" * 80)
     print("EXPERIMENT C2: First-Order Euler Characteristic Tracing")
     print("=" * 80)
 
-    cfg_euler = Config()
-    cfg_euler.N = 128
-    cfg_euler.T_end = 1.0
-    cfg_euler.dt = 1e-3
-    cfg_euler.model_type = "elm"
-    cfg_euler.sync_enabled = True
-    cfg_euler.use_rk4 = False  # <-- KEY: first-order Euler
-    cfg_euler.vis_every = 500
-    cfg_euler.error_every = 20
-    cfg_euler.output_dir = "outputs/exp_c_euler"
-    cfg_euler.compare_reference = True
-    cfg_euler.save_figures = True
+    cfg_euler = baseline_config(use_rk4=False, output_dir="outputs/exp_c_euler")
 
     res_euler = run_simulation(cfg_euler)
     results["euler"] = _extract_summary(res_euler)

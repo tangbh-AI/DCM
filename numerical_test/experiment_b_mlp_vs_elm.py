@@ -5,11 +5,12 @@ Compares two neural network realizations for the DCM concentration field:
   1. ELM (Extreme Learning Machine): hidden_dim=2048, ridge regression
   2. MLP (Multilayer Perceptron): width=128, depth=4, Adam optimizer
 
-Fixed parameters:
-  - N = 64, dt = 1e-3, T = 0.5 (reduced for quicker comparison)
-  - sync_enabled = True, use_rk4 = True
+Variable under test: model_type  (elm vs mlp)
+All other parameters = consistent within this experiment.
 
-Resumption: if outputs/experiment_b_summary.json exists with valid data, skip.
+NOTE: Reduced to N=64, T=0.5 because MLP training at N=128 would take
+~16 h.  The comparison between ELM and MLP is still valid since both
+configs share identical N, T, dt, sync, and RK4 settings.
 """
 
 import os
@@ -17,8 +18,10 @@ import sys
 import json
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from common import baseline_config, run_simulation, check_completed
 
-from common import Config, run_simulation, check_completed
+# Reduced-scale base for ELM/MLP comparison (MLP too slow at N=128)
+_B_SHARED = dict(N=64, T_end=0.5, vis_every=250, error_every=10)
 
 
 SUMMARY_PATH = "outputs/experiment_b_summary.json"
@@ -33,51 +36,28 @@ def main():
     results = {}
     os.makedirs("outputs", exist_ok=True)
 
-    # --- Config B1: ELM ---
+    # --- Config B1: ELM (reduced scale, only model_type differs from B2) ---
     print("\n" + "=" * 80)
     print("EXPERIMENT B1: ELM Representation")
     print("=" * 80)
 
-    cfg_elm = Config()
-    cfg_elm.N = 64
-    cfg_elm.T_end = 0.5
-    cfg_elm.dt = 1e-3
-    cfg_elm.model_type = "elm"
-    cfg_elm.sync_enabled = True
-    cfg_elm.use_rk4 = True
-    cfg_elm.vis_every = 250
-    cfg_elm.error_every = 10
-    cfg_elm.output_dir = "outputs/exp_b_elm"
-    cfg_elm.compare_reference = True
-    cfg_elm.save_figures = True
-
+    cfg_elm = baseline_config(model_type="elm", output_dir="outputs/exp_b_elm", **_B_SHARED)
     res_elm = run_simulation(cfg_elm)
     results["elm"] = _extract_summary(res_elm)
     print(f"\nELM complete. Wall time: {res_elm['wall_time']:.2f}s")
 
-    # --- Config B2: MLP ---
+    # --- Config B2: MLP (same as B1 except model_type and MLP settings) ---
     print("\n" + "=" * 80)
     print("EXPERIMENT B2: MLP Representation")
     print("=" * 80)
 
-    cfg_mlp = Config()
-    cfg_mlp.N = 64
-    cfg_mlp.T_end = 0.5
-    cfg_mlp.dt = 1e-3
-    cfg_mlp.model_type = "mlp"
-    cfg_mlp.sync_enabled = True
-    cfg_mlp.use_rk4 = True
+    cfg_mlp = baseline_config(model_type="mlp", output_dir="outputs/exp_b_mlp", **_B_SHARED)
     cfg_mlp.mlp_hidden_width = 128
     cfg_mlp.mlp_depth = 4
     cfg_mlp.mlp_lr = 5e-4
     cfg_mlp.mlp_epochs_init = 20000
     cfg_mlp.mlp_epochs_adv = 10000
     cfg_mlp.mlp_epochs_sync = 400
-    cfg_mlp.vis_every = 250
-    cfg_mlp.error_every = 10
-    cfg_mlp.output_dir = "outputs/exp_b_mlp"
-    cfg_mlp.compare_reference = True
-    cfg_mlp.save_figures = True
 
     res_mlp = run_simulation(cfg_mlp)
     results["mlp"] = _extract_summary(res_mlp)

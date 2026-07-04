@@ -1239,7 +1239,38 @@ def save_error_history(error_history, output_dir):
 
 
 # ============================================================
-# 11. Main simulation runner
+# 11. Shared baseline configuration
+# ============================================================
+def baseline_config(**overrides) -> Config:
+    """Canonical baseline for all ablation experiments.
+
+    Every experiment MUST start from this baseline and override ONLY
+    the variable(s) under test.  This ensures strict variable control.
+
+    Baseline:
+      N=128, T=1.0, dt=1e-3, ELM (hidden_dim=2048), sync=enabled, RK4
+    """
+    cfg = Config()
+    cfg.N = 128
+    cfg.T_end = 1.0
+    cfg.dt = 1e-3
+    cfg.model_type = "elm"
+    cfg.sync_enabled = True
+    cfg.use_rk4 = True
+    cfg.elm_hidden_dim = 2048
+    cfg.vis_every = 500
+    cfg.error_every = 20
+    cfg.compare_reference = True
+    cfg.save_figures = True
+    cfg.make_interactive_plots = False
+
+    for k, v in overrides.items():
+        setattr(cfg, k, v)
+    return cfg
+
+
+# ============================================================
+# 12. Main simulation runner
 # ============================================================
 def run_simulation(cfg: Config):
     """Run a DCM simulation with the given configuration.
