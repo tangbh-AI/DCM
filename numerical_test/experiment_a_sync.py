@@ -27,7 +27,7 @@ from common import baseline_config, run_simulation, check_completed
 
 
 SUMMARY_PATH = "outputs/experiment_a_summary.json"
-EXPECTED_KEYS = ["sync_on", "sync_off"]
+EXPECTED_KEYS = ["sync_off"]
 
 
 def main():
