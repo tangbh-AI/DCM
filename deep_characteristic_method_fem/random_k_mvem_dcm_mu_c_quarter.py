@@ -62,6 +62,13 @@ except Exception:  # pragma: no cover
 device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
 print(f"Using device: {device}")
 
+# ==========================================
+# Adaptive Sampling Configuration (from dcm_fem_multi_pinn_adptive.py)
+# ==========================================
+USE_ADAPTIVE_SAMPLING = True           # True: adaptive sampling, False: uniform
+ADAPTIVE_SAMPLE_FRACTION = 0.5         # Fraction of DOF points used for adaptive DCM training
+ADAPTIVE_UNIFORM_FRACTION = 0.1       # Fraction of DOF points used for uniform background sampling
+
 Array = np.ndarray
 
 # =============================================================================
@@ -850,14 +857,15 @@ def grid_values_from_points(points, values, N: int, L: float):
     """Map nodal values on a structured box mesh back to an N x N grid."""
     points = np.asarray(points)
     values = np.asarray(values).reshape(-1)
+    # grid[row, col] = grid[y_idx, x_idx] to match row-major node ordering
     grid = np.zeros((N, N), dtype=float)
 
     xs = np.linspace(0.0, L, N)
     ys = np.linspace(0.0, L, N)
     for k, (px, py) in enumerate(points):
-        i = int(np.argmin(np.abs(xs - px)))
-        j = int(np.argmin(np.abs(ys - py)))
-        grid[i, j] = values[k]
+        i = int(np.argmin(np.abs(xs - px)))     # x-index → col
+        j = int(np.argmin(np.abs(ys - py)))     # y-index → row
+        grid[j, i] = values[k]                  # grid[y_idx, x_idx]
     return grid
 
 
@@ -886,10 +894,12 @@ def sample_grid_bilinear(field, points, L: float):
     tx = xp - i0
     ty = yp - j0
 
-    v00 = field[i0, j0]
-    v10 = field[i1, j0]
-    v01 = field[i0, j1]
-    v11 = field[i1, j1]
+    # field[row, col] = field[y_idx, x_idx] from row-major reshape
+    # Access as field[j, i] to match (x=i*h, y=j*h)
+    v00 = field[j0, i0]
+    v10 = field[j0, i1]
+    v01 = field[j1, i0]
+    v11 = field[j1, i1]
 
     vals = (
         (1.0 - tx) * (1.0 - ty) * v00
@@ -898,6 +908,98 @@ def sample_grid_bilinear(field, points, L: float):
         + tx * ty * v11
     )
     return vals.reshape(original_shape)
+
+
+# ---------------------------------------------------------------------------
+# 9b. Adaptive sampling utilities (from dcm_fem_multi_pinn_adptive.py)
+# ---------------------------------------------------------------------------
+
+def compute_gradient_on_vem_grid(C_nodal: np.ndarray, n: int, L: float) -> np.ndarray:
+    """
+    Compute gradient magnitude on the VEM nodal grid (structured quad mesh).
+
+    The VEM mesh is an n×n structured quadrilateral grid with (n+1)×(n+1)
+    nodes.  This function reshapes the nodal array to a 2-D grid and uses
+    finite differences to estimate |∇C| at each node.
+
+    Args:
+        C_nodal: 1-D array of concentration values at mesh nodes, length (n+1)².
+        n: Number of elements per dimension (mesh is n×n quads).
+        L: Physical domain size [0, L]².
+
+    Returns:
+        grad_norm: 2-D array of shape (n+1, n+1) with |∇C| at each node.
+    """
+    N = n + 1  # nodes per dimension
+    # C_grid[row, col] = C_grid[j, i] → row=y, col=x  (row-major from vid)
+    C_grid = np.asarray(C_nodal, dtype=float).reshape(N, N)
+    h = L / n
+    grad_x = np.zeros_like(C_grid)
+    grad_y = np.zeros_like(C_grid)
+
+    # Interior points: central difference
+    # dC/dx → difference along columns (axis=1, i.e. x-direction)
+    grad_x[1:-1, 1:-1] = (C_grid[1:-1, 2:] - C_grid[1:-1, :-2]) / (2.0 * h)
+    # dC/dy → difference along rows (axis=0, i.e. y-direction)
+    grad_y[1:-1, 1:-1] = (C_grid[2:, 1:-1] - C_grid[:-2, 1:-1]) / (2.0 * h)
+
+    # Left/right boundaries for grad_x (one-sided difference in x-direction)
+    grad_x[:, 0] = (C_grid[:, 1] - C_grid[:, 0]) / h        # forward diff at left edge
+    grad_x[:, -1] = (C_grid[:, -1] - C_grid[:, -2]) / h     # backward diff at right edge
+
+    # Bottom/top boundaries for grad_y (one-sided difference in y-direction)
+    grad_y[0, :] = (C_grid[1, :] - C_grid[0, :]) / h        # forward diff at bottom edge
+    grad_y[-1, :] = (C_grid[-1, :] - C_grid[-2, :]) / h     # backward diff at top edge
+
+    grad_norm = np.sqrt(grad_x**2 + grad_y**2)
+    return grad_norm
+
+
+def adaptive_sample_from_grid(
+    grad_norm: np.ndarray,
+    Nc: int,
+    n: int,
+    L: float,
+    rng: Optional[np.random.RandomState] = None,
+) -> np.ndarray:
+    """
+    Weighted random sampling of grid nodes based on concentration gradient.
+
+    Nodes with larger |∇C| have higher probability of being selected,
+    focusing the DCM training on regions where the solution changes rapidly.
+
+    Args:
+        grad_norm: 2-D array of gradient magnitudes, shape (n+1, n+1).
+        Nc: Number of points to sample.
+        n: Number of elements per dimension.
+        L: Physical domain size.
+        rng: Optional RandomState for reproducibility.
+
+    Returns:
+        points: (Nc, 2) array of sampled (x, y) coordinates.
+    """
+    if rng is None:
+        rng = np.random.RandomState()
+
+    N = n + 1
+    flat_grad = grad_norm.flatten()
+    probs = flat_grad / (flat_grad.sum() + 1e-12)
+    # Avoid zero-probability points
+    probs = np.maximum(probs, 1e-12)
+    probs /= probs.sum()
+
+    Nc_actual = min(Nc, len(flat_grad))
+    idx = rng.choice(len(flat_grad), size=Nc_actual, p=probs, replace=False)
+
+    # Convert flat index to grid coordinates
+    # idx = j * N + i  →  i = col (x-index), j = row (y-index)
+    i_col = idx % N    # x-index
+    j_row = idx // N   # y-index
+    h = L / n
+    x_coords = i_col * h
+    y_coords = j_row * h
+    points = np.stack([x_coords, y_coords], axis=1)
+    return points
 
 
 # =============================================================================
@@ -1049,8 +1151,6 @@ class PINNConcentrationNet(nn.Module):
         self.net = nn.Sequential(
             nn.Linear(2, hidden_dim), act(),
             nn.Linear(hidden_dim, hidden_dim), act(),
-            nn.Linear(hidden_dim, hidden_dim), act(),
-            nn.Linear(hidden_dim, hidden_dim), act(),
             nn.Linear(hidden_dim, 1), nn.Sigmoid(),
         )
 
@@ -1185,6 +1285,11 @@ def solve_transport_dcm_vem(
     dof_pts = mesh.node.copy()
     dof_pts_t = _to_torch(dof_pts)
 
+    # Mesh grid dimension: n×n elements → (n+1)×(n+1) nodes
+    N_nodes_per_dim = int(np.sqrt(mesh.node.shape[0]) + 0.5)
+    n_vem = N_nodes_per_dim - 1  # number of elements per dimension
+    h_grid = pde.L / max(n_vem, 1)
+
     frame_paths: List[str] = []
     # Evaluate initial concentration from network for visualization
     C_init = predict_numpy(net_c, dof_pts).reshape(-1)
@@ -1193,6 +1298,12 @@ def solve_transport_dcm_vem(
             mesh, C_init, 0.0, 0, output_dir, pde, tag="dcm"))
 
     mass_history: List[Tuple[float, float, float]] = []
+
+    if USE_ADAPTIVE_SAMPLING:
+        print(f"  DCM training: ADAPTIVE sampling "
+              f"(gradient-based {ADAPTIVE_SAMPLE_FRACTION:.0%} + uniform {ADAPTIVE_UNIFORM_FRACTION:.0%})")
+    else:
+        print(f"  DCM training: UNIFORM sampling (all {len(dof_pts)} DOF points)")
 
     for n in tqdm(range(1, nsteps + 1), desc="DCM transport time stepping"):
         t_np1 = n * dt
@@ -1209,9 +1320,36 @@ def solve_transport_dcm_vem(
         ).to(device)
 
         # ---- B. Train network to C_target (DCM advection step) ----
-        loss_adv = _train_pinn_network(
-            net_c, optimizer_c, dof_pts_t, C_target_t, epochs_ncm
-        )
+        if USE_ADAPTIVE_SAMPLING:
+            # Compute gradient of C_target on the structured VEM nodal grid
+            C_target_flat = C_target_np.reshape(-1)
+            grad_norm = compute_gradient_on_vem_grid(C_target_flat, n_vem, pde.L)
+
+            # Adaptive points: sample from high-gradient regions
+            Nc_adaptive = int(len(dof_pts) * ADAPTIVE_SAMPLE_FRACTION)
+            Nc_uniform = int(len(dof_pts) * ADAPTIVE_UNIFORM_FRACTION)
+
+            adaptive_pts_np = adaptive_sample_from_grid(grad_norm, Nc_adaptive, n_vem, pde.L)
+            uniform_pts_np = np.random.uniform(0.0, pde.L, size=(Nc_uniform, 2))
+
+            # Combine adaptive and uniform points for coverage
+            train_pts_np = np.vstack([adaptive_pts_np, uniform_pts_np])
+            train_pts_t = _to_torch(train_pts_np)
+
+            # Interpolate C_target at training points using bilinear sampling
+            C_target_grid = C_target_flat.reshape(N_nodes_per_dim, N_nodes_per_dim)
+            C_target_train_np = sample_grid_bilinear(C_target_grid, train_pts_np, pde.L)
+            C_target_train_t = torch.from_numpy(
+                C_target_train_np.astype(np.float32).reshape(-1, 1)
+            ).to(device)
+
+            loss_adv = _train_pinn_network(
+                net_c, optimizer_c, train_pts_t, C_target_train_t, epochs_ncm
+            )
+        else:
+            loss_adv = _train_pinn_network(
+                net_c, optimizer_c, dof_pts_t, C_target_t, epochs_ncm
+            )
 
         # ---- C. Evaluate network at DOF points for VEM diffusion ----
         C_char_dof = predict_numpy(net_c, dof_pts).reshape(-1)
@@ -1679,7 +1817,7 @@ def run_dcm_experiment(
 if __name__ == "__main__":
     # Run with default parameters — edit these directly to customise.
     run_dcm_experiment(
-        n=64,
+        n=128,
         T_end=2,
         every_vis=50,
         output_dir="random_k_mvem_dcm_mu_c_quarter_results",
@@ -1688,17 +1826,17 @@ if __name__ == "__main__":
         dt=0.001,
         mu_resident=0.6,
         mu_injected=1.2,
-        viscosity_update_every=20,
-        error_every=20,
+        viscosity_update_every=50,
+        error_every=50,
         perm_noise_grid_res=150,
         perm_noise_octaves=60,
         perm_noise_base_sigma=50.0,
         perm_noise_seed=42,
-        pinn_hidden_dim=50,
+        pinn_hidden_dim=64,
         pinn_activation="tanh",
-        pinn_lr=1e-4,
+        pinn_lr=3e-4,
         pinn_epochs_init=50000,
-        pinn_epochs_ncm=30000,
+        pinn_epochs_ncm=20000,
         pinn_epochs_sync=500,
         run_traditional_cm=True,
     )
