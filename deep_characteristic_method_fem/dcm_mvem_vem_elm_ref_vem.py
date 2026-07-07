@@ -28,7 +28,7 @@ class Config:
     L: float = 1.0
 
     # h = 1 / (N - 1), so the number of grid nodes is N.
-    N: int = 128
+    N: int = 256
 
     # Miscible displacement model parameters.
     T_end: float = 1.0
@@ -59,9 +59,9 @@ class Config:
     permeability_channel_freq: float = 10.0
 
     # ELM neural characteristic model parameters.
-    elm_hidden_dim: int = 1024
-    elm_ridge: float = 1e-8
-    elm_weight_scale: float = 2.0
+    elm_hidden_dim: int = 2048
+    elm_ridge: float = 1e-5
+    elm_weight_scale: float = 4.0
     elm_bias_scale: float = 1.0
     elm_activation: str = "tanh"
     elm_predict_batch: int = 32768

@@ -95,8 +95,8 @@ def main():
         cfg.mlp_hidden_width = 128
         cfg.mlp_depth = 4
         cfg.mlp_lr = 5e-4
-        cfg.mlp_epochs_init = 5000
-        cfg.mlp_epochs_adv = 2000
+        cfg.mlp_epochs_init = 30000
+        cfg.mlp_epochs_adv = 10000
         cfg.mlp_epochs_sync = 200
         res = run_simulation(cfg)
         results["reduced_mlp"] = _extract(res)
