@@ -1356,9 +1356,9 @@ if __name__ == "__main__":
     cfg.mlp_depth = 4                   # number of hidden layers
     cfg.mlp_activation = "tanh"         # activation: tanh, relu, sigmoid
     cfg.mlp_lr = 5e-4                   # Adam learning rate
-    cfg.mlp_epochs_init = 60000         # epochs for initial condition fit
-    cfg.mlp_epochs_adv = 25000          # epochs per advection step
-    cfg.mlp_epochs_sync = 800           # epochs per synchronization step
+    cfg.mlp_epochs_init = 30000         # epochs for initial condition fit
+    cfg.mlp_epochs_adv = 10000          # epochs per advection step
+    cfg.mlp_epochs_sync = 200           # epochs per synchronization step
     cfg.mlp_predict_batch = 32768       # batch size for prediction
 
     # ---- Ablation switches ----
