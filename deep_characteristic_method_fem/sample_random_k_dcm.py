@@ -1919,7 +1919,7 @@ def run_dcm_experiment(
 
 if __name__ == "__main__":
     run_dcm_experiment(
-        n=80,
+        n=100,
         T_end=2,
         every_vis=5,
         output_dir="sample_random_k_dcm_results",
@@ -1940,7 +1940,7 @@ if __name__ == "__main__":
         pinn_epochs_ncm=10000,
         pinn_epochs_sync=300,
         # ★ DeltaC MLP 参数（替代原 sync 步骤）
-        epochs_delta=1000,
+        epochs_delta=10000,
         delta_hidden_dim=64,
         delta_lr=1e-3,
         # 随机采样参数（随时修改此处调试）
