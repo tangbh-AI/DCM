@@ -1121,44 +1121,6 @@ class PINNConcentrationNet(nn.Module):
         return self.net(x)
 
 
-# =============================================================================
-# 11b. ★ DeltaCNet —— 学习 VEM 扩散修正量 Δc 的 MLP
-# =============================================================================
-
-class DeltaCNet(nn.Module):
-    """
-    用于代替 sync 步骤的 MLP，学习从特征线解到 VEM 解的修正量 Δc。
-
-    输入: 网格点坐标 (x, y)
-    输出: Δc（无约束，可正可负，表示扩散步骤对浓度的修正）
-
-    与 PINNConcentrationNet 的区别：
-      - 最后一层没有 Sigmoid（Δc 不限于 [0,1]）
-      - 物理含义不同：学习的是"扩散修正"而非完整浓度场
-
-    最终浓度: c_final = c_char + Δc
-    损失函数: ||c' - c_final||  其中 c' 是 VEM 扩散解
-    """
-
-    def __init__(
-        self,
-        hidden_dim: int = 32,
-        activation: str = "tanh",
-        seed: int = 42,
-    ):
-        super().__init__()
-        torch.manual_seed(seed)
-        act = nn.Tanh if activation == "tanh" else nn.ReLU
-        self.net = nn.Sequential(
-            nn.Linear(2, hidden_dim), act(),
-            nn.Linear(hidden_dim, hidden_dim), act(),
-            nn.Linear(hidden_dim, 1),  # ★ 无 Sigmoid：Δc 可正可负
-        )
-
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        return self.net(x)
-
-
 # ---------------------------------------------------------------------------
 # Helper: 训练 PINN 网络
 # ---------------------------------------------------------------------------
@@ -1202,64 +1164,6 @@ def predict_numpy(net: PINNConcentrationNet, pts: np.ndarray) -> np.ndarray:
         return out.cpu().numpy().astype(np.float64).reshape(-1)
 
 
-def predict_delta_numpy(delta_net: DeltaCNet, pts: np.ndarray) -> np.ndarray:
-    """用 DeltaCNet 在给定点上预测 Δc（NumPy → NumPy）。"""
-    delta_net.eval()
-    with torch.no_grad():
-        x = _to_torch(pts)
-        out = delta_net(x)
-        return out.cpu().numpy().astype(np.float64).reshape(-1)
-
-
-def _train_delta_network(
-    delta_net: DeltaCNet,
-    optimizer: torch.optim.Optimizer,
-    dof_pts_t: torch.Tensor,
-    C_char_dof_t: torch.Tensor,
-    C_vem_t: torch.Tensor,
-    epochs: int,
-    verbose: bool = False,
-) -> Tuple[float, torch.Tensor]:
-    """
-    训练 DeltaCNet：学习从特征线解 c_char 到 VEM 解 c' 的修正量 Δc。
-
-    损失函数: MSE(C_vem, C_char_dof + Δc)
-
-    Args:
-        delta_net: 要训练的 DeltaCNet。
-        optimizer: 优化器。
-        dof_pts_t: 网格节点坐标 (N, 2)。
-        C_char_dof_t: 特征线网络在网格节点上的输出 c_char (N, 1)。
-        C_vem_t: VEM 扩散解 c' (N, 1)。
-        epochs: 训练轮数。
-        verbose: 是否打印每轮损失。
-
-    Returns:
-        (final_loss, c_final_t): 最终损失值和最终浓度 c_final = c_char + Δc。
-    """
-    delta_net.train()
-    loss_fn = nn.MSELoss()
-    final_loss = 0.0
-    c_final_t = C_char_dof_t  # fallback
-
-    for epoch in range(epochs):
-        optimizer.zero_grad()
-        delta_c = delta_net(dof_pts_t)           # Δc
-        c_pred = C_char_dof_t + delta_c           # c = c_char + Δc
-        loss = loss_fn(c_pred, C_vem_t)           # ||c' - c||
-        loss.backward()
-        optimizer.step()
-        final_loss = float(loss.item())
-
-    # 训练结束后计算最终的 c_final
-    delta_net.eval()
-    with torch.no_grad():
-        delta_c_final = delta_net(dof_pts_t)
-        c_final_t = C_char_dof_t + delta_c_final
-
-    return final_loss, c_final_t
-
-
 # =============================================================================
 # 12. ★ DCM 输运求解器（核心改动：随机连续采样训练）
 # =============================================================================
@@ -1277,10 +1181,6 @@ def solve_transport_dcm_vem(
     optimizer_c: optim.Adam,
     epochs_ncm: int = 10000,
     epochs_sync: int = 100,
-    # ★ DeltaC MLP 参数（替代原 sync 步骤）
-    epochs_delta: int = 500,
-    delta_hidden_dim: int = 32,
-    delta_lr: float = 1e-3,
     source_point: Array = np.array([0.0, 0.5]),
     # ★ 随机采样参数（可在此处或文件顶部修改）
     n_train_random: int = N_TRAIN_RANDOM,
@@ -1298,11 +1198,8 @@ def solve_transport_dcm_vem(
       D. 在随机训练点上训练网络拟合 C_target（对流步）
       E. 训练好的网络在网格节点上求值 → C_char_dof（特征线解）
       F. VEM 隐式 Euler 扩散求解（在网格节点上进行）→ C_new
-      G. ★ DeltaC MLP：学习扩散修正量 Δc，使得 c_char + Δc ≈ C_new
-         损失 = ||C_new - (C_char_dof + Δc)||
-         最终浓度 c_final = C_char_dof + Δc
-      H. Sync：将 net_c 同步到 c_final（用于下一时间步的特征线追踪）
-      I. 更新梯度场用于下一步的自适应采样
+      G. Sync：在网格节点上训练网络拟合 VEM 解
+      H. 更新梯度场用于下一步的自适应采样
     """
     scalar = assemble_scalar_vem(mesh, pde.d_m)
 
@@ -1340,13 +1237,6 @@ def solve_transport_dcm_vem(
     dof_pts = mesh.node.copy()
     dof_pts_t = _to_torch(dof_pts)
 
-    # ★ DeltaC MLP：学习扩散修正量 Δc（每个时间步重新训练）
-    delta_net = DeltaCNet(
-        hidden_dim=delta_hidden_dim,
-        activation="tanh",
-        seed=42,
-    ).to(device)
-    optimizer_delta = optim.Adam(delta_net.parameters(), lr=delta_lr)
 
     # 网格维度
     N_nodes_per_dim = int(np.sqrt(mesh.node.shape[0]) + 0.5)
@@ -1413,48 +1303,31 @@ def solve_transport_dcm_vem(
         C_new = solve_free(rhs)
         C_new = np.clip(C_new, 0.0, 1.0)
 
-        # ---- G. ★ DeltaC MLP：学习扩散修正量 Δc ----
-        # 将特征线解和 VEM 解转为 torch 张量
-        C_char_dof_t = torch.from_numpy(
-            C_char_dof.astype(np.float32).reshape(-1, 1)
-        ).to(device)
-        C_vem_t = torch.from_numpy(
+        # ---- G. Sync：在网格节点上训练网络拟合 VEM 解 ----
+        C_dof_t = torch.from_numpy(
             C_new.astype(np.float32).reshape(-1, 1)
         ).to(device)
-
-        # 训练 DeltaC MLP：损失 = ||C_new - (C_char_dof + Δc)||
-        loss_delta, c_final_t = _train_delta_network(
-            delta_net, optimizer_delta,
-            dof_pts_t, C_char_dof_t, C_vem_t,
-            epochs_delta,
-        )
-
-        # ---- H. Sync：将 net_c 同步到最终浓度 c_final = c_char + Δc ----
         loss_sync = _train_pinn_network(
-            net_c, optimizer_c, dof_pts_t, c_final_t, epochs_sync
+            net_c, optimizer_c, dof_pts_t, C_dof_t, epochs_sync
         )
 
-        # 最终浓度（NumPy，用于可视化和梯度更新）
-        C_final = c_final_t.cpu().numpy().astype(np.float64).reshape(-1)
-        C_final = np.clip(C_final, 0.0, 1.0)
+        # ---- H. 更新梯度场用于下一步自适应采样 ----
+        grad_norm_prev = compute_gradient_on_vem_grid(C_new, n_vem, pde.L)
 
-        # ---- I. 更新梯度场用于下一步自适应采样 ----
-        grad_norm_prev = compute_gradient_on_vem_grid(C_final, n_vem, pde.L)
-
-        # ---- J. 顺序显式耦合：更新 Darcy 速度 ----
+        # ---- I. 顺序显式耦合：更新 Darcy 速度 ----
         if viscosity_update_every and viscosity_update_every > 0 and n % viscosity_update_every == 0:
             darcy, u_cell, vel, umax = refresh_darcy_velocity(net_c)
 
-        # ---- K. 质量追踪 ----
-        mass = float(np.sum(scalar.M.diagonal() * C_final))
-        mass_history.append((t_np1, mass, float(np.max(C_final))))
+        # ---- J. 质量追踪 ----
+        mass = float(np.sum(scalar.M.diagonal() * C_new))
+        mass_history.append((t_np1, mass, float(np.max(C_new))))
 
-        # ---- L. 可视化 ----
+        # ---- K. 可视化 ----
         if every_vis and every_vis > 0 and (n % every_vis == 0 or n == nsteps):
             frame_paths.append(plot_concentration_frame(
-                mesh, C_final, t_np1, n, output_dir, pde, tag="dcm"))
+                mesh, C_new, t_np1, n, output_dir, pde, tag="dcm"))
 
-    return {"C_dof": C_final, "dt": dt, "nsteps": nsteps, "u_cell": u_cell,
+    return {"C_dof": C_new, "dt": dt, "nsteps": nsteps, "u_cell": u_cell,
             "umax": umax, "mass_history": np.asarray(mass_history),
             "frames": frame_paths, "darcy": darcy, "net_c": net_c}
 
@@ -1652,10 +1525,6 @@ def run_dcm_experiment(
     pinn_epochs_init: int = 50000,
     pinn_epochs_ncm: int = 10000,
     pinn_epochs_sync: int = 100,
-    # ★ DeltaC MLP 参数（替代原 sync 步骤）
-    epochs_delta: int = 500,
-    delta_hidden_dim: int = 32,
-    delta_lr: float = 1e-3,
     # ★ 随机采样参数（可在此修改）
     n_train_random: int = N_TRAIN_RANDOM,
     adaptive_fraction: float = ADAPTIVE_FRACTION,
@@ -1719,7 +1588,6 @@ def run_dcm_experiment(
     print(f"Physics: phi={phi}, d_m={d_m}, mu_r={mu_resident}, mu_i={mu_injected}")
     print(f"PINN: hidden={pinn_hidden_dim}, activation={pinn_activation}, lr={pinn_lr}, "
           f"epochs_init={pinn_epochs_init}, epochs_ncm={pinn_epochs_ncm}, epochs_sync={pinn_epochs_sync}")
-    print(f"DeltaC MLP: hidden={delta_hidden_dim}, lr={delta_lr}, epochs_delta={epochs_delta}")
     print(f"Random sampling: n_train={n_train_random}, adaptive={adaptive_fraction:.0%}, "
           f"uniform={uniform_fraction:.0%}, seed={sampling_seed}")
 
@@ -1790,9 +1658,6 @@ def run_dcm_experiment(
             optimizer_c=optimizer_c,
             epochs_ncm=pinn_epochs_ncm,
             epochs_sync=pinn_epochs_sync,
-            epochs_delta=epochs_delta,
-            delta_hidden_dim=delta_hidden_dim,
-            delta_lr=delta_lr,
             n_train_random=n_train_random,
             adaptive_fraction=adaptive_fraction,
             uniform_fraction=uniform_fraction,
@@ -1815,9 +1680,6 @@ def run_dcm_experiment(
             optimizer_c=optimizer_c,
             epochs_ncm=pinn_epochs_ncm,
             epochs_sync=pinn_epochs_sync,
-            epochs_delta=epochs_delta,
-            delta_hidden_dim=delta_hidden_dim,
-            delta_lr=delta_lr,
             n_train_random=n_train_random,
             adaptive_fraction=adaptive_fraction,
             uniform_fraction=uniform_fraction,
@@ -1888,9 +1750,6 @@ def run_dcm_experiment(
     print(f"  PINN epochs_init  = {pinn_epochs_init}")
     print(f"  PINN epochs_ncm   = {pinn_epochs_ncm}")
     print(f"  PINN epochs_sync  = {pinn_epochs_sync}")
-    print(f"  DeltaC epochs     = {epochs_delta}")
-    print(f"  DeltaC hidden_dim = {delta_hidden_dim}")
-    print(f"  DeltaC lr         = {delta_lr}")
     print(f"  n_train_random    = {n_train_random}")
     print(f"  adaptive_fraction = {adaptive_fraction}")
     print(f"  uniform_fraction  = {uniform_fraction}")
@@ -1939,10 +1798,6 @@ if __name__ == "__main__":
         pinn_epochs_init=20000,
         pinn_epochs_ncm=10000,
         pinn_epochs_sync=300,
-        # ★ DeltaC MLP 参数（替代原 sync 步骤）
-        epochs_delta=10000,
-        delta_hidden_dim=64,
-        delta_lr=1e-3,
         # 随机采样参数（随时修改此处调试）
         n_train_random=20000,
         adaptive_fraction=0.5,
