@@ -111,9 +111,9 @@ class Config:
     mlp_depth: int = 4
     mlp_activation: str = "tanh"
     mlp_lr: float = 5e-4
-    mlp_epochs_init: int = 60000
-    mlp_epochs_adv: int = 25000
-    mlp_epochs_sync: int = 800
+    mlp_epochs_init: int = 30000
+    mlp_epochs_adv: int = 10000
+    mlp_epochs_sync: int = 200
     mlp_predict_batch: int = 32768
 
     # --- Ablation switches ---
@@ -1327,7 +1327,7 @@ if __name__ == "__main__":
 
     # ---- Time ----
     cfg.T_end = 1.0                     # final simulation time
-    cfg.dt = 1e-3                       # time step size
+    cfg.dt = 1e-2                       # time step size
 
     # ---- Physics ----
     cfg.phi = 0.2                       # porosity
@@ -1352,13 +1352,13 @@ if __name__ == "__main__":
     cfg.permeability_channel_freq = 10.0  # channel sine frequency
 
     # ---- MLP hyperparameters ----
-    cfg.mlp_hidden_width = 128          # neurons per hidden layer
+    cfg.mlp_hidden_width = 64          # neurons per hidden layer
     cfg.mlp_depth = 4                   # number of hidden layers
     cfg.mlp_activation = "tanh"         # activation: tanh, relu, sigmoid
     cfg.mlp_lr = 5e-4                   # Adam learning rate
-    cfg.mlp_epochs_init = 30000         # epochs for initial condition fit
-    cfg.mlp_epochs_adv = 10000          # epochs per advection step
-    cfg.mlp_epochs_sync = 200           # epochs per synchronization step
+    cfg.mlp_epochs_init = 60000         # epochs for initial condition fit
+    cfg.mlp_epochs_adv = 25000          # epochs per advection step
+    cfg.mlp_epochs_sync = 800           # epochs per synchronization step
     cfg.mlp_predict_batch = 32768       # batch size for prediction
 
     # ---- Ablation switches ----
