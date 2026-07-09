@@ -82,7 +82,7 @@ class Config:
 
     # --- Time ---
     T_end: float = 1.0
-    dt: float = 1e-3
+    dt: float = 1e-2
 
     # --- Physical parameters ---
     phi: float = 0.2
@@ -1327,7 +1327,7 @@ if __name__ == "__main__":
 
     # ---- Time ----
     cfg.T_end = 1.0                     # final simulation time
-    cfg.dt = 1e-3                       # time step size
+    cfg.dt = 1e-2                       # time step size
 
     # ---- Physics ----
     cfg.phi = 0.2                       # porosity

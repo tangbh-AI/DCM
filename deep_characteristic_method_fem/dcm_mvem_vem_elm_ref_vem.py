@@ -28,7 +28,7 @@ class Config:
     L: float = 1.0
 
     # h = 1 / (N - 1), so the number of grid nodes is N.
-    N: int = 256
+    N: int = 128
 
     # Miscible displacement model parameters.
     T_end: float = 1.0

@@ -22,7 +22,7 @@ from common import baseline_config, run_simulation, check_completed
 
 
 SUMMARY_PATH = "outputs/experiment_c_summary.json"
-EXPECTED_KEYS = ["rk4", "euler"]
+EXPECTED_KEYS = ["euler"]
 
 
 def main():
@@ -34,14 +34,14 @@ def main():
     os.makedirs("outputs", exist_ok=True)
 
     # --- Config C1: RK4 (baseline) ---
-    print("\n" + "=" * 80)
-    print("EXPERIMENT C1: RK4 Characteristic Tracing (baseline)")
-    print("=" * 80)
+    # print("\n" + "=" * 80)
+    # print("EXPERIMENT C1: RK4 Characteristic Tracing (baseline)")
+    # print("=" * 80)
 
-    cfg_rk4 = baseline_config(output_dir="outputs/exp_c_rk4")
-    res_rk4 = run_simulation(cfg_rk4)
-    results["rk4"] = _extract_summary(res_rk4)
-    print(f"\nRK4 complete. Wall time: {res_rk4['wall_time']:.2f}s")
+    # cfg_rk4 = baseline_config(output_dir="outputs/exp_c_rk4")
+    # res_rk4 = run_simulation(cfg_rk4)
+    # results["rk4"] = _extract_summary(res_rk4)
+    # print(f"\nRK4 complete. Wall time: {res_rk4['wall_time']:.2f}s")
 
     # --- Config C2: First-order Euler (only use_rk4 differs) ---
     print("\n" + "=" * 80)

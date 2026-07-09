@@ -1253,7 +1253,7 @@ def baseline_config(**overrides) -> Config:
     cfg = Config()
     cfg.N = 128
     cfg.T_end = 1.0
-    cfg.dt = 1e-3
+    cfg.dt = 1e-2
     cfg.model_type = "elm"
     cfg.sync_enabled = True
     cfg.use_rk4 = True
