@@ -67,7 +67,7 @@ print(f"Using device: {device}")
 # ==========================================
 USE_ADAPTIVE_SAMPLING = True           # True: adaptive sampling, False: uniform
 ADAPTIVE_SAMPLE_FRACTION = 0.65         # Fraction of DOF points used for adaptive DCM training
-ADAPTIVE_UNIFORM_FRACTION = 0.1       # Fraction of DOF points used for uniform background sampling
+ADAPTIVE_UNIFORM_FRACTION = 0.15       # Fraction of DOF points used for uniform background sampling
 
 Array = np.ndarray
 
@@ -1817,13 +1817,13 @@ def run_dcm_experiment(
 if __name__ == "__main__":
     # Run with default parameters — edit these directly to customise.
     run_dcm_experiment(
-        n=128,
+        n=100,
         T_end=2,
         every_vis=5,
         output_dir="random_k_mvem_dcm_mu_c_quarter_results",
         d_m=1e-4,
         phi=1.0,
-        dt=0.01,
+        dt=0.005,
         mu_resident=0.6,
         mu_injected=1.2,
         viscosity_update_every=5,
@@ -1833,10 +1833,10 @@ if __name__ == "__main__":
         perm_noise_base_sigma=50.0,
         perm_noise_seed=42,
         pinn_hidden_dim=64,
-        pinn_activation="tanh",
+        pinn_activation="relu",
         pinn_lr=5e-4,
-        pinn_epochs_init=20000,
-        pinn_epochs_ncm=10000,
-        pinn_epochs_sync=300,
+        pinn_epochs_init=30000,
+        pinn_epochs_ncm=15000,
+        pinn_epochs_sync=400,
         run_traditional_cm=True,
     )
