@@ -66,7 +66,7 @@ print(f"Using device: {device}")
 # Adaptive Sampling Configuration (from dcm_fem_multi_pinn_adptive.py)
 # ==========================================
 USE_ADAPTIVE_SAMPLING = True           # True: adaptive sampling, False: uniform
-ADAPTIVE_SAMPLE_FRACTION = 0.65         # Fraction of DOF points used for adaptive DCM training
+ADAPTIVE_SAMPLE_FRACTION = 0.7         # Fraction of DOF points used for adaptive DCM training
 ADAPTIVE_UNIFORM_FRACTION = 0.15       # Fraction of DOF points used for uniform background sampling
 
 Array = np.ndarray
@@ -1832,7 +1832,7 @@ if __name__ == "__main__":
         perm_noise_octaves=60,
         perm_noise_base_sigma=50.0,
         perm_noise_seed=42,
-        pinn_hidden_dim=80,
+        pinn_hidden_dim=64,
         pinn_activation="relu",
         pinn_lr=5e-4,
         pinn_epochs_init=30000,
