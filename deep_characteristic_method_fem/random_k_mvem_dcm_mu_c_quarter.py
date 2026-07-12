@@ -1288,7 +1288,6 @@ def solve_transport_dcm_vem(
     # Mesh grid dimension: n×n elements → (n+1)×(n+1) nodes
     N_nodes_per_dim = int(np.sqrt(mesh.node.shape[0]) + 0.5)
     n_vem = N_nodes_per_dim - 1  # number of elements per dimension
-    h_grid = pde.L / max(n_vem, 1)
 
     frame_paths: List[str] = []
     # Evaluate initial concentration from network for visualization
@@ -1356,17 +1355,14 @@ def solve_transport_dcm_vem(
 
         # ---- D. Build RHS and VEM implicit Euler diffusion solve ----
         rhs = pde.phi * (scalar.M @ C_char_dof)
-
         # Implicit source: constant part (c_new term already on LHS diagonal)
         rhs[source_cell_nodes] += dt / n_loc
 
         C_new = solve_free(rhs)
-        # C_dof = np.clip(C_new, 0.0, 1.0)
+        # ✅ 关键修正：将扩散解裁剪到物理范围 [0, 1]，防止数值过冲
+        C_new = np.clip(C_new, 0.0, 1.0)
 
         # ---- E. Sync: train network to VEM solution ----
-        # C_dof_t = torch.from_numpy(
-        #     C_dof.astype(np.float32).reshape(-1, 1)
-        # ).to(device)
         C_dof = torch.from_numpy(
             C_new.astype(np.float32).reshape(-1, 1)
         ).to(device)
@@ -1378,11 +1374,11 @@ def solve_transport_dcm_vem(
         if viscosity_update_every and viscosity_update_every > 0 and n % viscosity_update_every == 0:
             darcy, u_cell, vel, umax = refresh_darcy_velocity(net_c)
 
-        # ---- G. Mass tracking ----
+        # ---- G. Mass tracking (uses clipped C_new) ----
         mass = float(np.sum(scalar.M.diagonal() * C_new))
         mass_history.append((t_np1, mass, float(np.max(C_new))))
 
-        # ---- H. Visualization ----
+        # ---- H. Visualization (uses clipped C_new) ----
         if every_vis and every_vis > 0 and (n % every_vis == 0 or n == nsteps):
             frame_paths.append(plot_concentration_frame(
                 mesh, C_new, t_np1, n, output_dir, pde, tag="dcm"))
@@ -1390,8 +1386,6 @@ def solve_transport_dcm_vem(
     return {"C_dof": C_new, "dt": dt, "nsteps": nsteps, "u_cell": u_cell,
             "umax": umax, "mass_history": np.asarray(mass_history),
             "frames": frame_paths, "darcy": darcy, "net_c": net_c}
-
-
 # =============================================================================
 # 13. Traditional CM Transport Solver (verbatim from cm_vem)
 # =============================================================================
