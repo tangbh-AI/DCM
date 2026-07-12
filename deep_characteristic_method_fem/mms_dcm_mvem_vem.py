@@ -501,11 +501,14 @@ class MixedDarcyVEMSolver:
         f_v_vals = source_f_v(xc, yc, self.cfg)
         half_area = 0.5 * self.area
 
-        # Local RHS: (|K|/2) * [f_u, f_u, f_v, f_v] for [left, right, bottom, top]
+        # 在 __init__ 中 self.local_D 已经存储了 D 矩阵 (4,2)
+        # D = [[-h/2, 0], [h/2, 0], [0, -h/2], [0, h/2]]
+
         for c in range(self.num_cells):
             fu = f_u_vals[c]
             fv = f_v_vals[c]
-            rhs_local = half_area * np.array([fu, fu, fv, fv], dtype=float)
+            f_center = np.array([fu, fv])             # (2,)
+            rhs_local = self.local_D @ f_center       # (4,)  → 正确的局部贡献
             edges = self.cell_edges[c]
             signs = self.cell_signs[c]
             for loc in range(4):
@@ -901,7 +904,7 @@ def save_snapshot(step, current_time, p_grid, u_grid, v_grid, c_grid,
     fig.savefig(os.path.join(output_dir, f"snapshot_step_{step:06d}.png"),
                 dpi=cfg.figure_dpi, bbox_inches="tight")
     plt.close(fig)
-    
+
 def save_error_history(error_history, output_dir):
     if not error_history:
         return
