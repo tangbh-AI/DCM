@@ -1137,11 +1137,11 @@ def run_verification():
     cfg = Config()
 
     # --- Mesh (coarse for fast verification) ---
-    cfg.N = 32
+    cfg.N = 100
     cfg.L = 2.0
 
     # --- Time (short simulation) ---
-    cfg.T_end = 0.1
+    cfg.T_end = 1
     cfg.dt = 0.005
 
     # --- Physics (MMS) ---
@@ -1155,10 +1155,10 @@ def run_verification():
     cfg.mlp_hidden_width = 64
     cfg.mlp_depth = 3
     cfg.mlp_activation = "tanh"
-    cfg.mlp_lr = 1e-3
-    cfg.mlp_epochs_init = 3
-    cfg.mlp_epochs_adv = 1
-    cfg.mlp_epochs_sync = 1
+    cfg.mlp_lr = 5e-4
+    cfg.mlp_epochs_init = 30000
+    cfg.mlp_epochs_adv = 12000
+    cfg.mlp_epochs_sync = 300
     cfg.mlp_predict_batch = 8192
 
     # --- Switches ---
