@@ -1,0 +1,1121 @@
+"""
+random_k_mvem_dcm_mu_c_quarter.py  (modified: straight high-K channel between wells)
+
+Modified version:
+  - Injection well at (0.25, 0.25)
+  - Production well at (0.75, 0.75)
+  - A straight, narrow high-permeability channel connects the two wells.
+    Background permeability = 1.0, channel permeability = constant K_channel.
+  - No Perlin noise; permeability field is deterministic.
+  - All other physics and numerics (mixed VEM, DCM/PINN, scalar VEM) unchanged.
+"""
+
+from __future__ import annotations
+
+import os
+import copy
+import math
+from dataclasses import dataclass
+from typing import Callable, Dict, List, Tuple, Optional
+
+import numpy as np
+from scipy.sparse import coo_matrix, csr_matrix, bmat, lil_matrix
+from scipy.sparse.linalg import spsolve, factorized
+try:
+    from scipy.interpolate import LinearNDInterpolator, NearestNDInterpolator, RegularGridInterpolator
+except Exception:
+    LinearNDInterpolator = None
+    NearestNDInterpolator = None
+    RegularGridInterpolator = None
+try:
+    from scipy.ndimage import gaussian_filter
+except Exception:
+    gaussian_filter = None
+import torch
+import torch.nn as nn
+import torch.optim as optim
+
+import matplotlib
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt
+
+try:
+    from tqdm.auto import tqdm
+except Exception:
+    def tqdm(iterable=None, **kwargs):
+        return iterable if iterable is not None else []
+
+device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
+print(f"Using device: {device}")
+
+# Adaptive Sampling Configuration (same as original)
+USE_ADAPTIVE_SAMPLING = True
+ADAPTIVE_SAMPLE_FRACTION = 0.5
+ADAPTIVE_UNIFORM_FRACTION = 0.15
+
+Array = np.ndarray
+
+# =============================================================================
+# 1. Basic polygon quadrature and mesh helpers  (unchanged)
+# =============================================================================
+
+def tri_quad_rule_degree5():
+    r = math.sqrt(15.0)
+    a1 = (6.0 - r) / 21.0
+    b1 = (9.0 + 2.0 * r) / 21.0
+    a2 = (6.0 + r) / 21.0
+    b2 = (9.0 - 2.0 * r) / 21.0
+    bary = np.array([
+        [1/3, 1/3, 1/3],
+        [a1, a1, b1], [a1, b1, a1], [b1, a1, a1],
+        [a2, a2, b2], [a2, b2, a2], [b2, a2, a2],
+    ], dtype=float)
+    w = np.array([
+        9.0/80.0,
+        (155.0 + r)/2400.0, (155.0 + r)/2400.0, (155.0 + r)/2400.0,
+        (155.0 - r)/2400.0, (155.0 - r)/2400.0, (155.0 - r)/2400.0,
+    ], dtype=float)
+    return bary, w
+
+def polygon_area_centroid(poly: Array) -> Tuple[float, Array]:
+    x = poly[:, 0]; y = poly[:, 1]
+    xp = np.roll(x, -1); yp = np.roll(y, -1)
+    cross = x * yp - xp * y
+    A = 0.5 * np.sum(cross)
+    if abs(A) < 1e-14:
+        raise ValueError("Degenerate polygon with near-zero area.")
+    Cx = np.sum((x + xp) * cross) / (6.0 * A)
+    Cy = np.sum((y + yp) * cross) / (6.0 * A)
+    return A, np.array([Cx, Cy], dtype=float)
+
+def polygon_diameter(poly: Array) -> float:
+    d2 = 0.0
+    for i in range(len(poly)):
+        diff = poly[i+1:] - poly[i]
+        if diff.size:
+            d2 = max(d2, float(np.max(np.sum(diff * diff, axis=1))))
+    return math.sqrt(d2)
+
+def cross2d(u, v):
+    return u[0] * v[1] - u[1] * v[0]
+
+def integral_polygon(fun: Callable[[Array], Array], poly: Array) -> Array:
+    A_signed, c = polygon_area_centroid(poly)
+    if A_signed < 0:
+        poly = poly[::-1].copy()
+        A_signed, c = polygon_area_centroid(poly)
+    bary, w = tri_quad_rule_degree5()
+    out = None
+    n = len(poly)
+    for i in range(n):
+        a = c; b = poly[i]; d = poly[(i + 1) % n]
+        detJ = abs(cross2d(b - a, d - a))
+        pts = bary[:, [0]] * a + bary[:, [1]] * b + bary[:, [2]] * d
+        vals = np.asarray(fun(pts), dtype=float)
+        if vals.ndim == 0:
+            vals = vals.reshape(1, 1)
+        elif vals.ndim == 1:
+            vals = vals.reshape(-1, 1) if vals.shape[0] == len(w) else vals.reshape(1, -1)
+        contrib = detJ * np.tensordot(w, vals, axes=(0, 0))
+        out = contrib if out is None else out + contrib
+    return np.asarray(out).squeeze()
+
+# =============================================================================
+# 2. Mesh construction (unchanged)
+# =============================================================================
+
+def make_quad_mesh(nx: int, ny: int, L: float = 1.0) -> Tuple[Array, List[List[int]]]:
+    nodes = []
+    for j in range(ny + 1):
+        for i in range(nx + 1):
+            nodes.append([L * i / nx, L * j / ny])
+    node = np.asarray(nodes, dtype=float)
+    def vid(i: int, j: int) -> int:
+        return j * (nx + 1) + i
+    elem: List[List[int]] = []
+    for j in range(ny):
+        for i in range(nx):
+            elem.append([vid(i, j), vid(i + 1, j), vid(i + 1, j + 1), vid(i, j + 1)])
+    return node, elem
+
+@dataclass
+class MeshData:
+    node: Array
+    elem: List[List[int]]
+    edge: Array
+    elem2edge: List[List[int]]
+    edge2elem: List[List[int]]
+    bd_edge_idx: Array
+    centroid: Array
+    area: Array
+    diameter: Array
+
+def build_mesh_data(node: Array, elem: List[List[int]]) -> MeshData:
+    node = np.asarray(node, dtype=float)
+    elem_ccw: List[List[int]] = []
+    centroid = []
+    area = []
+    diameter = []
+    for ids in elem:
+        ids2 = list(ids)
+        poly = node[ids2]
+        A, c = polygon_area_centroid(poly)
+        if A < 0:
+            ids2 = ids2[::-1]
+            poly = node[ids2]
+            A, c = polygon_area_centroid(poly)
+        elem_ccw.append(ids2)
+        centroid.append(c)
+        area.append(abs(A))
+        diameter.append(polygon_diameter(poly))
+    edge_dict: Dict[Tuple[int, int], int] = {}
+    elem2edge: List[List[int]] = []
+    edge2elem: List[List[int]] = []
+    edges: List[Tuple[int, int]] = []
+    for k, ids in enumerate(elem_ccw):
+        n = len(ids)
+        loc = []
+        for i in range(n):
+            a = ids[i]; b = ids[(i + 1) % n]
+            key = (a, b) if a < b else (b, a)
+            if key not in edge_dict:
+                edge_dict[key] = len(edges)
+                edges.append(key)
+                edge2elem.append([])
+            eid = edge_dict[key]
+            loc.append(eid)
+            edge2elem[eid].append(k)
+        elem2edge.append(loc)
+    bd = [i for i, cells in enumerate(edge2elem) if len(cells) == 1]
+    return MeshData(
+        node=node, elem=elem_ccw,
+        edge=np.asarray(edges, dtype=int),
+        elem2edge=elem2edge, edge2elem=edge2elem,
+        bd_edge_idx=np.asarray(bd, dtype=int),
+        centroid=np.asarray(centroid, dtype=float),
+        area=np.asarray(area, dtype=float),
+        diameter=np.asarray(diameter, dtype=float),
+    )
+
+# =============================================================================
+# 3. Ray-casting point-in-polygon test (unchanged)
+# =============================================================================
+
+def point_in_polygon(pt: Array, poly: Array) -> bool:
+    x, y = pt[0], pt[1]
+    inside = False
+    n = len(poly)
+    p1 = poly[0]
+    for i in range(n + 1):
+        p2 = poly[i % n]
+        if (p1[1] > y) != (p2[1] > y):
+            if x < (p2[0] - p1[0]) * (y - p1[1]) / (p2[1] - p1[1]) + p1[0]:
+                inside = not inside
+        p1 = p2
+    return inside
+
+def find_cell_containing_point(mesh: MeshData, point: Array) -> int:
+    for iel, ids in enumerate(mesh.elem):
+        poly = mesh.node[np.array(ids)]
+        if point_in_polygon(point, poly):
+            return iel
+    dists = np.linalg.norm(mesh.centroid - point.reshape(1, 2), axis=1)
+    return int(np.argmin(dists))
+
+# =============================================================================
+# 4. Straight high‑K channel permeability (NEW)
+# =============================================================================
+
+def straight_channel_permeability(pts: Array,
+                                  inj: Tuple[float, float],
+                                  prod: Tuple[float, float],
+                                  channel_K: float = 100.0,
+                                  channel_width: float = 0.05) -> Array:
+    """
+    Scalar permeability: background = 1.0, a narrow straight band
+    between injection and production wells has constant K = channel_K.
+    """
+    pts = np.atleast_2d(pts)
+    inj_arr = np.array(inj, dtype=float)
+    prod_arr = np.array(prod, dtype=float)
+    # Vector from injection to production
+    v = prod_arr - inj_arr
+    L_seg = np.linalg.norm(v)
+    if L_seg < 1e-14:
+        return np.ones(pts.shape[0])
+    v_unit = v / L_seg
+    # Project points onto the line, clamp to segment
+    t = np.dot(pts - inj_arr, v_unit)
+    t_clamped = np.clip(t, 0.0, L_seg)
+    projection = inj_arr + np.outer(t_clamped, v_unit)
+    dist = np.linalg.norm(pts - projection, axis=1)
+    # Inside channel if distance < half width
+    inside = dist < (channel_width / 2.0)
+    K = np.where(inside, channel_K, 1.0)
+    return K
+
+# =============================================================================
+# 5. Problem data (modified for new wells and channel)
+# =============================================================================
+
+@dataclass
+class ProblemData:
+    K_fun: Callable[[Array], Array]
+    K_inv_fun: Callable[[Array], Array]
+    div_u: Callable[[Array], Array]
+    g_f: Callable[[Array], Array]
+    boundary_flux: Callable[[Array], Array]
+    c_initial: Callable[[Array], Array]
+    c_inlet: Callable[[Array, float], Array]
+    c_source: Callable[[Array, float], Array]
+    source_is_zero: bool = True
+    phi: float = 1.0
+    d_m: float = 1e-4
+    L: float = 1.0
+    mu_resident: float = 1.0
+    mu_injected: float = 0.2
+    concentration_sampler: Optional[Callable[[Array], Array]] = None
+    point_source_strengths: Optional[Dict[Tuple[float, float], float]] = None
+    # Additional info for plotting
+    inj_point: Tuple[float, float] = (0.25, 0.25)
+    prod_point: Tuple[float, float] = (0.75, 0.75)
+
+
+def viscosity_from_concentration(c: Array,
+                                 mu_resident: float = 0.9,
+                                 mu_injected: float = 1.2) -> Array:
+    if mu_resident <= 0.0 or mu_injected <= 0.0:
+        raise ValueError("Viscosities must be positive.")
+    c_arr = np.clip(np.asarray(c, dtype=float), 0.0, 1.0)
+    inv_quarter_mix = ((1.0 - c_arr) * mu_resident ** (-0.25)
+                       + c_arr * mu_injected ** (-0.25))
+    return inv_quarter_mix ** (-4.0)
+
+
+def default_point_source_problem(
+    L: float = 1.0,
+    phi: float = 1.0,
+    d_m: float = 5e-5,
+    mu_resident: float = 1.0,
+    mu_injected: float = 0.2,
+    inj_point: Tuple[float, float] = (0.25, 0.25),
+    prod_point: Tuple[float, float] = (0.75, 0.75),
+    channel_K: float = 100.0,
+    channel_width: float = 0.05,
+) -> ProblemData:
+    """
+    Point‑source driven flow with a straight high‑K channel between wells.
+    f = +0.05 at injection, f = -0.05 at production; zero elsewhere.
+    g = 0 on all boundaries.
+    s = (1 - c) at injection, zero elsewhere.
+    """
+
+    # Permeability tensor (isotropic, scalar K)
+    def K_fun(pts: Array) -> Array:
+        pts = np.atleast_2d(pts)
+        k = straight_channel_permeability(pts, inj_point, prod_point,
+                                          channel_K, channel_width)
+        out = np.zeros((pts.shape[0], 2, 2), dtype=float)
+        out[:, 0, 0] = k
+        out[:, 1, 1] = k
+        return out
+
+    def K_inv_fun(pts: Array) -> Array:
+        pts = np.atleast_2d(pts)
+        k = straight_channel_permeability(pts, inj_point, prod_point,
+                                          channel_K, channel_width)
+        out = np.zeros((pts.shape[0], 2, 2), dtype=float)
+        out[:, 0, 0] = 1.0 / k
+        out[:, 1, 1] = 1.0 / k
+        return out
+
+    def div_u(pts: Array) -> Array:
+        pts = np.atleast_2d(pts)
+        return np.zeros(pts.shape[0], dtype=float)
+
+    def g_f(pts: Array) -> Array:
+        pts = np.atleast_2d(pts)
+        return np.zeros((pts.shape[0], 2), dtype=float)
+
+    def boundary_flux(pts: Array) -> Array:
+        pts = np.atleast_2d(pts)
+        return np.zeros(pts.shape[0], dtype=float)
+
+    def c_initial(pts: Array) -> Array:
+        pts = np.atleast_2d(pts)
+        return np.zeros(pts.shape[0], dtype=float)
+
+    def c_inlet(pts: Array, t: float) -> Array:
+        pts = np.atleast_2d(pts)
+        return np.zeros(pts.shape[0], dtype=float)
+
+    def c_source(pts: Array, t: float) -> Array:
+        pts = np.atleast_2d(pts)
+        return np.zeros(pts.shape[0], dtype=float)
+
+    return ProblemData(
+        K_fun=K_fun,
+        K_inv_fun=K_inv_fun,
+        div_u=div_u,
+        g_f=g_f,
+        boundary_flux=boundary_flux,
+        c_initial=c_initial,
+        c_inlet=c_inlet,
+        c_source=c_source,
+        source_is_zero=True,
+        phi=phi,
+        d_m=d_m,
+        L=L,
+        mu_resident=mu_resident,
+        mu_injected=mu_injected,
+        point_source_strengths={
+            inj_point: 0.05,     # source
+            prod_point: -0.05    # sink
+        },
+        inj_point=inj_point,
+        prod_point=prod_point,
+    )
+
+# =============================================================================
+# 6. Mixed VEM Darcy solver (unchanged, uses pde.K_fun)
+# =============================================================================
+
+@dataclass
+class DarcyResult:
+    uh: Array
+    ph: Array
+    info: Dict[str, object]
+
+def local_K_at_cell(pde: ProblemData, xK: Array) -> Tuple[Array, Array]:
+    K_base = np.asarray(pde.K_fun(xK.reshape(1, 2))[0], dtype=float)
+    Ki_base = np.asarray(pde.K_inv_fun(xK.reshape(1, 2))[0], dtype=float)
+    mu = 1.0
+    concentration_sampler = getattr(pde, "concentration_sampler", None)
+    if concentration_sampler is not None:
+        cK = float(np.asarray(concentration_sampler(xK.reshape(1, 2))).reshape(-1)[0])
+        mu = float(viscosity_from_concentration(cK, pde.mu_resident, pde.mu_injected))
+    K_eff = K_base / mu
+    Ki_eff = Ki_base * mu
+    return K_eff, Ki_eff
+
+def mh_eval_factory(K: Array, xK: float, yK: float, hK: float):
+    def mh(points: Array) -> Array:
+        pts = np.atleast_2d(points)
+        x, y = pts[:, 0], pts[:, 1]
+        m2 = (x - xK) / hK; m3 = (y - yK) / hK
+        out = np.zeros((pts.shape[0], 5, 2), dtype=float)
+        out[:, 0, :] = K @ np.array([1.0, 0.0])
+        out[:, 1, :] = K @ np.array([0.0, 1.0])
+        out[:, 2, :] = np.outer(2.0 * m2, K @ np.array([1.0, 0.0]))
+        out[:, 3, 0] = K[0, 0] * m3 + K[0, 1] * m2
+        out[:, 3, 1] = K[1, 0] * m3 + K[1, 1] * m2
+        out[:, 4, :] = np.outer(2.0 * m3, K @ np.array([0.0, 1.0]))
+        return out
+    return mh
+
+def scaled_m_eval(points: Array, xK: float, yK: float, hK: float) -> Array:
+    pts = np.atleast_2d(points)
+    x, y = pts[:, 0], pts[:, 1]
+    m2 = (x - xK) / hK; m3 = (y - yK) / hK
+    return np.column_stack([m2, m3, m2**2, m2*m3, m3**2])
+
+def solve_darcy_mixed_vem(mesh: MeshData, pde: ProblemData) -> DarcyResult:
+    # (identical to original, omitted for brevity but included in full code below)
+    node, elem = mesh.node, mesh.elem
+    NT, NE = len(elem), len(mesh.edge)
+    NNdofA = 2 * NE + NT
+    NNdofB = NT
+    NNdof = NNdofA + NNdofB
+    bd_set = set(mesh.bd_edge_idx.tolist())
+    sgn_base: List[Array] = []
+    for ids, eids in zip(elem, mesh.elem2edge):
+        Nv = len(ids)
+        sgnedge = np.array([1.0 if ids[i] < ids[(i+1) % Nv] else -1.0 for i in range(Nv)])
+        for j, eid in enumerate(eids):
+            if eid in bd_set: sgnedge[j] = 1.0
+        sgnelem = np.ones(2 * Nv + 1); sgnelem[:Nv] = sgnedge
+        sgn_base.append(sgnelem)
+    iiA=[]; jjA=[]; ssA=[]; iiB=[]; jjB=[]; ssB=[]
+    rhs_u = np.zeros(NNdofA); rhs_p = np.zeros(NNdofB)
+    Ph=[]; elem2dof=[]; local_meta=[]
+    for iel, ids in tqdm(enumerate(elem), total=NT, desc="Assembling Darcy mVEM"):
+        ids = list(ids); Nv = len(ids); NdofA = 2*Nv + 1
+        poly = node[ids]
+        xK, yK = mesh.centroid[iel]; hK = mesh.diameter[iel]; areaK = mesh.area[iel]
+        K, K_inv = local_K_at_cell(pde, mesh.centroid[iel])
+        mh_fun = mh_eval_factory(K, xK, yK, hK)
+        v1 = np.arange(Nv); v2 = np.roll(v1, -1)
+        x=poly[:,0]; y=poly[:,1]
+        xe=0.5*(x[v1]+x[v2]); ye=0.5*(y[v1]+y[v2])
+        Ne_loc = np.column_stack([y[v2]-y[v1], x[v1]-x[v2]])
+        Te_loc = np.column_stack([-Ne_loc[:,1], Ne_loc[:,0]])
+        D = np.zeros((NdofA,5))
+        for j in range(Nv):
+            pa = poly[v1[j]].reshape(1,2); pb = poly[v2[j]].reshape(1,2)
+            va = mh_fun(pa)[0]; vb = mh_fun(pb)[0]
+            D[j,:] = 0.5*((va+vb) @ Ne_loc[j])
+            D[Nv+j,:] = (1.0/12.0)*((vb-va) @ Ne_loc[j])
+            D[-1,:] += 0.5*((va+vb) @ Te_loc[j])
+        ci = np.zeros(NdofA); ci[:Nv] = 1.0/areaK
+        Intm = integral_polygon(lambda pts: scaled_m_eval(pts, xK, yK, hK), poly)
+        I1 = np.outer(Intm, ci)
+        rij = np.zeros((NdofA,Nv)); rij[:Nv,:]=np.eye(Nv)
+        sij = np.zeros((NdofA,Nv)); sij[Nv:2*Nv,:]=np.eye(Nv)
+        rija = rij - 6.0*sij; rije = rij; rijb = rij + 6.0*sij
+        I2 = np.zeros((5,NdofA))
+        for j in range(Nv):
+            ma = scaled_m_eval(poly[v1[j]].reshape(1,2), xK, yK, hK)[0]
+            me = scaled_m_eval(np.array([[xe[j], ye[j]]]), xK, yK, hK)[0]
+            mb = scaled_m_eval(poly[v2[j]].reshape(1,2), xK, yK, hK)[0]
+            I2 += (np.outer(ma, rija[:,j]) + 4.0*np.outer(me, rije[:,j]) + np.outer(mb, rijb[:,j]))/6.0
+        Bs = hK*(-I1 + I2); Gs = Bs @ D
+        try: Pis = np.linalg.solve(Gs, Bs)
+        except np.linalg.LinAlgError: Pis = np.linalg.pinv(Gs) @ Bs
+        Pi = D @ Pis; I = np.eye(NdofA)
+        AK = Pis.T @ Gs @ Pis + np.linalg.norm(K_inv, ord="fro") * ((I-Pi).T @ (I-Pi))
+        sgnelem = sgn_base[iel]; AK *= np.outer(sgnelem, sgnelem)
+        BK = np.zeros(NdofA); BK[:Nv]=1.0; BK *= sgnelem
+        def gf_dot_mh(pts):
+            gf = pde.g_f(pts); mhv = mh_fun(pts)
+            return np.einsum("ni,nai->na", gf, mhv)
+        gf_mh = np.asarray(integral_polygon(gf_dot_mh, poly), dtype=float).reshape(5)
+        gK = Pis.T @ gf_mh; gK *= sgnelem
+        fK = float(integral_polygon(lambda pts: pde.div_u(pts), poly))
+        indexDofA = np.array(mesh.elem2edge[iel] + [eid+NE for eid in mesh.elem2edge[iel]] + [iel+2*NE], dtype=int)
+        indexDofB = iel
+        for a_loc, a_glob in enumerate(indexDofA):
+            rhs_u[a_glob] += gK[a_loc]
+            iiB.append(a_glob); jjB.append(indexDofB); ssB.append(BK[a_loc])
+            for b_loc, b_glob in enumerate(indexDofA):
+                iiA.append(a_glob); jjA.append(b_glob); ssA.append(AK[a_loc, b_loc])
+        rhs_p[indexDofB] += fK
+        sgnPis = Pis * sgnelem.reshape(1,-1)
+        Ph.append(sgnPis); elem2dof.append(indexDofA)
+        local_meta.append({"D":D, "Pis":sgnPis, "centroid":mesh.centroid[iel],
+                           "diameter":hK, "K":K, "poly":poly})
+    if pde.point_source_strengths is not None:
+        for (px, py), strength in pde.point_source_strengths.items():
+            cell_idx = find_cell_containing_point(mesh, np.array([px, py]))
+            rhs_p[cell_idx] += strength
+    A = coo_matrix((ssA,(iiA,jjA)), shape=(NNdofA,NNdofA)).tocsr()
+    B = coo_matrix((ssB,(iiB,jjB)), shape=(NNdofA,NNdofB)).tocsr()
+    d = mesh.area.reshape(-1,1)
+    zeroBB = csr_matrix((NNdofB, NNdofB))
+    zeroA1 = csr_matrix((NNdofA, 1))
+    system = bmat([[A, B, zeroA1],[B.T, zeroBB, csr_matrix(d)],[zeroA1.T, csr_matrix(d.T), csr_matrix((1,1))]], format="csr")
+    ff = np.concatenate([rhs_u, rhs_p, np.array([0.0])])
+    is_bd = np.zeros(NNdof+1, dtype=bool)
+    is_bd[mesh.bd_edge_idx] = True
+    is_bd[mesh.bd_edge_idx + NE] = True
+    sol = np.zeros(NNdof+1)
+    ff2 = ff - system @ sol
+    free = ~is_bd
+    sol[free] = spsolve(system[free][:, free], ff2[free])
+    uh = sol[:NNdofA]
+    ph = -sol[NNdofA:NNdofA+NNdofB]
+    ph -= float(np.sum(ph * mesh.area) / np.sum(mesh.area))
+    info = {"mesh":mesh, "Ph":Ph, "elem2dof":elem2dof, "local_meta":local_meta,
+            "A":A, "B":B, "system":system, "rhs":ff, "bd_dofs":np.where(is_bd)[0]}
+    return DarcyResult(uh=uh, ph=ph, info=info)
+
+def projected_velocity_at_cell_centers(result: DarcyResult) -> Array:
+    mesh = result.info["mesh"]
+    vel = np.zeros((len(mesh.elem), 2))
+    for iel, meta in enumerate(result.info["local_meta"]):
+        xK, yK = meta["centroid"]; hK = meta["diameter"]; K = meta["K"]
+        mh_fun = mh_eval_factory(K, xK, yK, hK)
+        coeff = result.info["Ph"][iel] @ result.uh[result.info["elem2dof"][iel]]
+        mhv = mh_fun(np.array([[xK, yK]]))[0]
+        vel[iel, :] = coeff @ mhv
+    return vel
+
+# =============================================================================
+# 7. Velocity sampling and characteristic tracing (unchanged)
+# =============================================================================
+
+def cell_center_sampler(mesh: MeshData, values: Array) -> Callable[[Array], Array]:
+    centers = mesh.centroid; vals = np.asarray(values, dtype=float)
+    if LinearNDInterpolator is not None and NearestNDInterpolator is not None and len(centers) >= 3:
+        lin0 = LinearNDInterpolator(centers, vals[:,0], fill_value=np.nan)
+        lin1 = LinearNDInterpolator(centers, vals[:,1], fill_value=np.nan)
+        near0 = NearestNDInterpolator(centers, vals[:,0])
+        near1 = NearestNDInterpolator(centers, vals[:,1])
+        def sample(pts):
+            pts2 = np.atleast_2d(pts)
+            u = np.asarray(lin0(pts2), dtype=float); v = np.asarray(lin1(pts2), dtype=float)
+            bad = ~np.isfinite(u)
+            if np.any(bad): u[bad] = near0(pts2[bad])
+            bad = ~np.isfinite(v)
+            if np.any(bad): v[bad] = near1(pts2[bad])
+            return np.column_stack([u, v])
+        return sample
+    def sample(pts):
+        pts2 = np.atleast_2d(pts)
+        d2 = ((pts2[:,None,:]-centers[None,:,:])**2).sum(axis=2)
+        idx = np.argmin(d2, axis=1)
+        return vals[idx]
+    return sample
+
+def departure_points_rk4(points, velocity, dt, phi, L=1.0):
+    x0 = np.asarray(points, dtype=float)
+    def a(p): return velocity(p)/phi
+    k1 = a(x0); k2 = a(x0 - 0.5*dt*k1); k3 = a(x0 - 0.5*dt*k2); k4 = a(x0 - dt*k3)
+    dep = x0 - (dt/6.0)*(k1 + 2*k2 + 2*k3 + k4)
+    dep[:,0] = np.clip(dep[:,0], 0.0, L); dep[:,1] = np.clip(dep[:,1], 0.0, L)
+    return dep
+
+# =============================================================================
+# 8. Scalar VEM for concentration (unchanged)
+# =============================================================================
+
+@dataclass
+class ScalarVEM:
+    mesh: MeshData; M: csr_matrix; K: csr_matrix
+
+def assemble_scalar_vem(mesh: MeshData, diffusion: float) -> ScalarVEM:
+    NN = mesh.node.shape[0]; Mdiag = np.zeros(NN)
+    ii=[]; jj=[]; ss=[]
+    for iel, ids in enumerate(mesh.elem):
+        ids_arr = np.array(ids, dtype=int)
+        poly = mesh.node[ids_arr]; Nv = len(ids)
+        xK, yK = mesh.centroid[iel]; hK = mesh.diameter[iel]; areaK = mesh.area[iel]
+        x,y = poly[:,0], poly[:,1]
+        v1=np.arange(Nv); v2=np.roll(v1,-1)
+        Ne = np.column_stack([y[v2]-y[v1], x[v1]-x[v2]])
+        D = np.column_stack([np.ones(Nv), (x-xK)/hK, (y-yK)/hK])
+        B = np.zeros((3, Nv)); B[0,:] = 1.0/Nv
+        int_phi_n = np.zeros((Nv,2))
+        for e in range(Nv):
+            a=e; b=(e+1)%Nv
+            int_phi_n[a]+=0.5*Ne[e]; int_phi_n[b]+=0.5*Ne[e]
+        B[1,:] = int_phi_n[:,0]/hK; B[2,:] = int_phi_n[:,1]/hK
+        G = B @ D
+        try: Pis = np.linalg.solve(G, B)
+        except np.linalg.LinAlgError: Pis = np.linalg.pinv(G) @ B
+        Pi = D @ Pis
+        Ggrad = G.copy(); Ggrad[0,:]=0.0; Ggrad[:,0]=0.0
+        Acons = Pis.T @ Ggrad @ Pis
+        alpha = max(float(np.trace(Acons))/max(Nv,1), 1.0)
+        Astab = alpha * ((np.eye(Nv)-Pi).T @ (np.eye(Nv)-Pi))
+        AK = diffusion * (Acons + Astab)
+        for a, ia in enumerate(ids_arr):
+            Mdiag[ia] += areaK/Nv
+            for b, ib in enumerate(ids_arr):
+                ii.append(ia); jj.append(ib); ss.append(AK[a,b])
+    M = csr_matrix((Mdiag, (np.arange(NN), np.arange(NN))), shape=(NN, NN))
+    K = coo_matrix((ss, (ii,jj)), shape=(NN,NN)).tocsr()
+    return ScalarVEM(mesh, M, K)
+
+def nodal_interpolator(node, values):
+    vals = np.asarray(values, dtype=float)
+    if LinearNDInterpolator is not None and NearestNDInterpolator is not None and len(node)>=3:
+        lin = LinearNDInterpolator(node, vals, fill_value=np.nan)
+        near = NearestNDInterpolator(node, vals)
+        def interp(pts):
+            pts2 = np.atleast_2d(pts); out = np.asarray(lin(pts2), dtype=float)
+            bad = ~np.isfinite(out)
+            if np.any(bad): out[bad] = near(pts2[bad])
+            return out
+        return interp
+    def interp(pts):
+        pts2 = np.atleast_2d(pts)
+        d2 = ((pts2[:,None,:]-node[None,:,:])**2).sum(axis=2)
+        idx = np.argmin(d2, axis=1)
+        return vals[idx]
+    return interp
+
+def assemble_scalar_load(mesh, source):
+    F = np.zeros(mesh.node.shape[0])
+    for ids in mesh.elem:
+        poly = mesh.node[np.array(ids, dtype=int)]
+        val = float(integral_polygon(lambda pts: source(pts), poly))
+        for i in ids: F[i] += val/len(ids)
+    return F
+
+# =============================================================================
+# 9. Grid utilities (unchanged)
+# =============================================================================
+
+def grid_values_from_points(points, values, N, L):
+    points = np.asarray(points); values = np.asarray(values).reshape(-1)
+    grid = np.zeros((N, N), dtype=float)
+    xs = np.linspace(0.0, L, N); ys = np.linspace(0.0, L, N)
+    for k, (px, py) in enumerate(points):
+        i = int(np.argmin(np.abs(xs-px))); j = int(np.argmin(np.abs(ys-py)))
+        grid[j, i] = values[k]
+    return grid
+
+def sample_grid_bilinear(field, points, L):
+    field = np.asarray(field); points = np.asarray(points, dtype=float)
+    original_shape = points.shape[:-1]; pts = points.reshape(-1,2)
+    N0, N1 = field.shape; assert N0 == N1
+    Ng = N0; hx = L/(Ng-1)
+    xp = np.clip(pts[:,0], 0.0, L)/hx; yp = np.clip(pts[:,1], 0.0, L)/hx
+    i0 = np.floor(xp).astype(int); j0 = np.floor(yp).astype(int)
+    i0 = np.clip(i0, 0, Ng-2); j0 = np.clip(j0, 0, Ng-2)
+    i1 = i0+1; j1 = j0+1
+    tx = xp - i0; ty = yp - j0
+    v00 = field[j0, i0]; v10 = field[j0, i1]; v01 = field[j1, i0]; v11 = field[j1, i1]
+    vals = (1.0-tx)*(1.0-ty)*v00 + tx*(1.0-ty)*v10 + (1.0-tx)*ty*v01 + tx*ty*v11
+    return vals.reshape(original_shape)
+
+def compute_gradient_on_vem_grid(C_nodal, n, L):
+    N = n+1; C_grid = np.asarray(C_nodal).reshape(N, N); h = L/n
+    grad_x = np.zeros_like(C_grid); grad_y = np.zeros_like(C_grid)
+    grad_x[1:-1, 1:-1] = (C_grid[1:-1, 2:] - C_grid[1:-1, :-2])/(2.0*h)
+    grad_y[1:-1, 1:-1] = (C_grid[2:, 1:-1] - C_grid[:-2, 1:-1])/(2.0*h)
+    grad_x[:, 0] = (C_grid[:, 1] - C_grid[:, 0])/h
+    grad_x[:, -1] = (C_grid[:, -1] - C_grid[:, -2])/h
+    grad_y[0, :] = (C_grid[1, :] - C_grid[0, :])/h
+    grad_y[-1, :] = (C_grid[-1, :] - C_grid[-2, :])/h
+    grad_norm = np.sqrt(grad_x**2 + grad_y**2)
+    return grad_norm
+
+def adaptive_sample_from_grid(grad_norm, Nc, n, L, rng=None):
+    if rng is None: rng = np.random.RandomState()
+    N = n+1; flat_grad = grad_norm.flatten()
+    probs = flat_grad / (flat_grad.sum() + 1e-12)
+    probs = np.maximum(probs, 1e-12); probs /= probs.sum()
+    Nc_actual = min(Nc, len(flat_grad))
+    idx = rng.choice(len(flat_grad), size=Nc_actual, p=probs, replace=False)
+    i_col = idx % N; j_row = idx // N; h = L/n
+    x_coords = i_col * h; y_coords = j_row * h
+    points = np.stack([x_coords, y_coords], axis=1)
+    return points
+
+# =============================================================================
+# 10. Visualization functions (modified for straight channel)
+# =============================================================================
+
+def plot_concentration_frame(mesh, C, t, step, output_dir, pde, tag=""):
+    os.makedirs(output_dir, exist_ok=True)
+    fig, ax = plt.subplots(figsize=(6.0, 5.2))
+    tri = ax.tricontourf(mesh.node[:,0], mesh.node[:,1], C, levels=15, vmin=0.0, vmax=1.0, cmap="viridis")
+    cb = fig.colorbar(tri, ax=ax); cb.set_label("Injected-fluid concentration")
+    # Draw straight channel segment and wells
+    inj = pde.inj_point; prod = pde.prod_point
+    ax.plot([inj[0], prod[0]], [inj[1], prod[1]], "w--", lw=1.5, label="high‑K channel")
+    ax.scatter(*inj, s=64, c="red", edgecolors="black", linewidths=0.8, zorder=5, marker="*", label="source")
+    ax.scatter(*prod, s=64, c="white", edgecolors="black", linewidths=0.8, zorder=5, marker="*", label="sink")
+    ax.legend(loc="upper right", frameon=True)
+    ax.set_title(f"Concentration [{tag}], step={step}, t={t:.4f}")
+    ax.set_xlabel("x"); ax.set_ylabel("y")
+    ax.set_xlim(0.0, pde.L); ax.set_ylim(0.0, pde.L)
+    ax.set_aspect("equal")
+    fig.tight_layout()
+    suffix = f"_{tag}" if tag else ""
+    path = os.path.join(output_dir, f"C{suffix}_step_{step:05d}.png")
+    fig.savefig(path, dpi=180); plt.close(fig)
+    return path
+
+def plot_concentration_comparison(mesh, c_dcm, c_cm, t, step, output_dir, pde, metrics=None):
+    os.makedirs(output_dir, exist_ok=True)
+    diff = c_dcm - c_cm
+    fig, axes = plt.subplots(1, 3, figsize=(18, 5.0))
+    im0 = axes[0].tricontourf(mesh.node[:,0], mesh.node[:,1], c_dcm, levels=15, vmin=0.0, vmax=1.0, cmap="viridis")
+    axes[0].set_title("DCM (PINN+VEM) concentration"); fig.colorbar(im0, ax=axes[0])
+    im1 = axes[1].tricontourf(mesh.node[:,0], mesh.node[:,1], c_cm, levels=15, vmin=0.0, vmax=1.0, cmap="viridis")
+    axes[1].set_title("CM (traditional) concentration"); fig.colorbar(im1, ax=axes[1])
+    vmax = max(float(np.max(np.abs(diff))), 1e-14)
+    im2 = axes[2].tricontourf(mesh.node[:,0], mesh.node[:,1], diff, levels=15, cmap="coolwarm", vmin=-vmax, vmax=vmax)
+    title2 = f"Difference (DCM - CM), t={t:.4f}"
+    if metrics: title2 += f"\nL2={metrics['l2']:.3e}, relL2={metrics['rel_l2']:.3e}, Linf={metrics['linf']:.3e}"
+    axes[2].set_title(title2); fig.colorbar(im2, ax=axes[2])
+    for ax in axes:
+        inj = pde.inj_point; prod = pde.prod_point
+        ax.plot([inj[0], prod[0]], [inj[1], prod[1]], "w--", lw=1.0, alpha=0.6)
+        ax.set_xlabel("x"); ax.set_ylabel("y")
+        ax.set_xlim(0.0, pde.L); ax.set_ylim(0.0, pde.L)
+        ax.set_aspect("equal")
+    fig.suptitle(f"Step {step}, t = {t:.4f}")
+    fig.tight_layout()
+    path = os.path.join(output_dir, f"comparison_step_{step:05d}.png")
+    fig.savefig(path, dpi=180); plt.close(fig)
+    return path
+
+def plot_permeability_velocity(mesh, pde, darcy, output_dir):
+    os.makedirs(output_dir, exist_ok=True)
+    # Evaluate scalar permeability directly from K_fun
+    k_node = pde.K_fun(mesh.node)[:, 0, 0]
+    u_cell = projected_velocity_at_cell_centers(darcy)
+    fig, ax = plt.subplots(figsize=(6.0, 5.2))
+    tri = ax.tripcolor(mesh.node[:,0], mesh.node[:,1], k_node, shading="gouraud", cmap="magma")
+    cb = fig.colorbar(tri, ax=ax); cb.set_label("permeability k(x,y)")
+    skip = max(1, len(mesh.centroid)//900)
+    ax.quiver(mesh.centroid[::skip,0], mesh.centroid[::skip,1],
+              u_cell[::skip,0], u_cell[::skip,1], color="white", alpha=0.75)
+    inj = pde.inj_point; prod = pde.prod_point
+    ax.plot([inj[0], prod[0]], [inj[1], prod[1]], "c--", lw=1.2, label="high‑K channel")
+    ax.scatter(*inj, s=80, c="red", edgecolors="black", linewidths=0.8, zorder=5, marker="*", label="source")
+    ax.scatter(*prod, s=80, c="white", edgecolors="black", linewidths=0.8, zorder=5, marker="*", label="sink")
+    ax.legend(loc="upper right", frameon=True)
+    ax.set_title("Permeability field and projected Darcy velocity")
+    ax.set_xlabel("x"); ax.set_ylabel("y")
+    ax.set_xlim(0.0, pde.L); ax.set_ylim(0.0, pde.L)
+    ax.set_aspect("equal")
+    fig.tight_layout()
+    path = os.path.join(output_dir, "permeability_velocity.png")
+    fig.savefig(path, dpi=200); plt.close(fig)
+    return path
+
+# =============================================================================
+# 11. PINN Concentration Network (unchanged)
+# =============================================================================
+
+class PINNConcentrationNet(nn.Module):
+    def __init__(self, hidden_dim=64, activation="tanh", seed=42):
+        super().__init__()
+        torch.manual_seed(seed)
+        act = nn.Tanh if activation == "tanh" else nn.ReLU
+        self.net = nn.Sequential(
+            nn.Linear(2, hidden_dim), act(),
+            nn.Linear(hidden_dim, hidden_dim), act(),
+            nn.Linear(hidden_dim, hidden_dim), nn.GELU(),
+            nn.Linear(hidden_dim, 1)
+        )
+    def forward(self, x): return self.net(x)
+
+def _train_pinn_network(net, optimizer, pts_t, target, epochs, verbose=False):
+    net.train(); loss_fn = nn.MSELoss(); final_loss = 0.0
+    for epoch in range(epochs):
+        optimizer.zero_grad(); pred = net(pts_t)
+        loss = loss_fn(pred, target); loss.backward(); optimizer.step()
+        final_loss = float(loss.item())
+    return final_loss
+
+def _to_torch(pts):
+    return torch.from_numpy(np.asarray(pts, dtype=np.float32).reshape(-1,2)).to(device)
+
+def predict_numpy(net, pts):
+    net.eval()
+    with torch.no_grad():
+        x = _to_torch(pts); out = net(x)
+        return out.cpu().numpy().astype(np.float64).reshape(-1)
+
+# =============================================================================
+# 12. DCM Transport Solver (modified to use new well position)
+# =============================================================================
+
+def solve_transport_dcm_vem(
+    mesh, pde, darcy, T_end, dt, every_vis, output_dir,
+    viscosity_update_every, net_c, optimizer_c,
+    epochs_ncm=10000, epochs_sync=100,
+    source_point=None):
+    if source_point is None:
+        source_point = np.array(pde.inj_point)
+    scalar = assemble_scalar_vem(mesh, pde.d_m)
+    def refresh_darcy_velocity(net):
+        def conc_sampler(pts):
+            return predict_numpy(net, np.atleast_2d(pts))
+        pde.concentration_sampler = conc_sampler
+        darcy_new = solve_darcy_mixed_vem(mesh, pde)
+        u_cell_new = projected_velocity_at_cell_centers(darcy_new)
+        speed_new = np.linalg.norm(u_cell_new, axis=1)
+        umax_new = max(float(np.max(speed_new)), 1e-14)
+        vel_new = cell_center_sampler(mesh, u_cell_new)
+        return darcy_new, u_cell_new, vel_new, umax_new
+    darcy, u_cell, vel, umax = refresh_darcy_velocity(net_c)
+    nsteps = max(1, int(math.ceil(T_end/dt)))
+    source_cell = find_cell_containing_point(mesh, source_point)
+    source_cell_nodes = np.array(mesh.elem[source_cell], dtype=int)
+    n_loc = len(source_cell_nodes)
+    A_diff = pde.phi * scalar.M + dt * scalar.K
+    src_diag = coo_matrix((np.full(n_loc, dt/n_loc), (source_cell_nodes, source_cell_nodes)),
+                          shape=(A_diff.shape[0], A_diff.shape[0]))
+    A_diff = A_diff + src_diag
+    solve_free = factorized(A_diff.tocsc())
+    dof_pts = mesh.node.copy(); dof_pts_t = _to_torch(dof_pts)
+    N_nodes_per_dim = int(np.sqrt(mesh.node.shape[0]) + 0.5)
+    n_vem = N_nodes_per_dim - 1
+    frame_paths = []
+    C_init = predict_numpy(net_c, dof_pts).reshape(-1)
+    if every_vis and every_vis > 0:
+        frame_paths.append(plot_concentration_frame(mesh, C_init, 0.0, 0, output_dir, pde, tag="dcm"))
+    mass_history = []
+    print(f"  DCM training: {'ADAPTIVE' if USE_ADAPTIVE_SAMPLING else 'UNIFORM'} sampling")
+    for n in tqdm(range(1, nsteps+1), desc="DCM transport time stepping"):
+        t_np1 = n*dt
+        dep = departure_points_rk4(dof_pts, vel, dt, pde.phi, L=pde.L)
+        net_c_frozen = copy.deepcopy(net_c)
+        for param in net_c_frozen.parameters(): param.requires_grad = False
+        C_target_np = predict_numpy(net_c_frozen, dep).reshape(-1,1)
+        C_target_t = torch.from_numpy(C_target_np.astype(np.float32)).to(device)
+        if USE_ADAPTIVE_SAMPLING:
+            C_target_flat = C_target_np.reshape(-1)
+            grad_norm = compute_gradient_on_vem_grid(C_target_flat, n_vem, pde.L)
+            Nc_adaptive = int(len(dof_pts)*ADAPTIVE_SAMPLE_FRACTION)
+            Nc_uniform = int(len(dof_pts)*ADAPTIVE_UNIFORM_FRACTION)
+            adaptive_pts_np = adaptive_sample_from_grid(grad_norm, Nc_adaptive, n_vem, pde.L)
+            uniform_pts_np = np.random.uniform(0.0, pde.L, size=(Nc_uniform,2))
+            train_pts_np = np.vstack([adaptive_pts_np, uniform_pts_np])
+            train_pts_t = _to_torch(train_pts_np)
+            C_target_grid = C_target_flat.reshape(N_nodes_per_dim, N_nodes_per_dim)
+            C_target_train_np = sample_grid_bilinear(C_target_grid, train_pts_np, pde.L)
+            C_target_train_t = torch.from_numpy(C_target_train_np.astype(np.float32).reshape(-1,1)).to(device)
+            loss_adv = _train_pinn_network(net_c, optimizer_c, train_pts_t, C_target_train_t, epochs_ncm)
+        else:
+            loss_adv = _train_pinn_network(net_c, optimizer_c, dof_pts_t, C_target_t, epochs_ncm)
+        C_char_dof = predict_numpy(net_c, dof_pts).reshape(-1)
+        rhs = pde.phi * (scalar.M @ C_char_dof)
+        rhs[source_cell_nodes] += dt/n_loc
+        C_new = solve_free(rhs)
+        C_new = np.clip(C_new, 0.0, 1.0)
+        C_dof = torch.from_numpy(C_new.astype(np.float32).reshape(-1,1)).to(device)
+        loss_sync = _train_pinn_network(net_c, optimizer_c, dof_pts_t, C_dof, epochs_sync)
+        if viscosity_update_every and n % viscosity_update_every == 0:
+            darcy, u_cell, vel, umax = refresh_darcy_velocity(net_c)
+        mass = float(np.sum(scalar.M.diagonal() * C_new))
+        mass_history.append((t_np1, mass, float(np.max(C_new))))
+        if every_vis and (n % every_vis == 0 or n == nsteps):
+            frame_paths.append(plot_concentration_frame(mesh, C_new, t_np1, n, output_dir, pde, tag="dcm"))
+    return {"C_dof": C_new, "dt": dt, "nsteps": nsteps, "u_cell": u_cell,
+            "umax": umax, "mass_history": np.asarray(mass_history),
+            "frames": frame_paths, "darcy": darcy, "net_c": net_c}
+
+# =============================================================================
+# 13. Traditional CM Transport Solver (modified for new well position)
+# =============================================================================
+
+def solve_transport_characteristic_vem(
+    mesh, pde, darcy, T_end, dt, every_vis, output_dir,
+    viscosity_update_every, source_point=None):
+    if source_point is None:
+        source_point = np.array(pde.inj_point)
+    scalar = assemble_scalar_vem(mesh, pde.d_m)
+    C = pde.c_initial(mesh.node)
+    def refresh_darcy_velocity(C_current):
+        pde.concentration_sampler = nodal_interpolator(mesh.node, C_current)
+        darcy_new = solve_darcy_mixed_vem(mesh, pde)
+        u_cell_new = projected_velocity_at_cell_centers(darcy_new)
+        speed_new = np.linalg.norm(u_cell_new, axis=1)
+        umax_new = max(float(np.max(speed_new)), 1e-14)
+        vel_new = cell_center_sampler(mesh, u_cell_new)
+        return darcy_new, u_cell_new, vel_new, umax_new
+    darcy, u_cell, vel, umax = refresh_darcy_velocity(C)
+    nsteps = max(1, int(math.ceil(T_end/dt)))
+    A = pde.phi * scalar.M + dt * scalar.K
+    source_cell = find_cell_containing_point(mesh, source_point)
+    source_cell_nodes = np.array(mesh.elem[source_cell], dtype=int)
+    n_loc = len(source_cell_nodes)
+    src_diag = coo_matrix((np.full(n_loc, dt/n_loc), (source_cell_nodes, source_cell_nodes)),
+                          shape=(A.shape[0], A.shape[0]))
+    A = A + src_diag
+    solve_free = factorized(A.tocsc())
+    frame_paths = []
+    if every_vis:
+        frame_paths.append(plot_concentration_frame(mesh, C, 0.0, 0, output_dir, pde, tag="cm"))
+    mass_history = []
+    for n in tqdm(range(1, nsteps+1), desc="CM transport time stepping"):
+        t_np1 = n*dt
+        dep = departure_points_rk4(mesh.node, vel, dt, pde.phi, L=pde.L)
+        C_old = nodal_interpolator(mesh.node, C)(dep)
+        rhs = pde.phi * (scalar.M @ C_old)
+        rhs[source_cell_nodes] += dt/n_loc
+        C_new = solve_free(rhs)
+        C = np.clip(C_new, 0.0, 1.0)
+        if viscosity_update_every and n % viscosity_update_every == 0:
+            darcy, u_cell, vel, umax = refresh_darcy_velocity(C)
+        mass = float(np.sum(scalar.M.diagonal() * C))
+        mass_history.append((t_np1, mass, float(np.max(C))))
+        if every_vis and (n % every_vis == 0 or n == nsteps):
+            frame_paths.append(plot_concentration_frame(mesh, C, t_np1, n, output_dir, pde, tag="cm"))
+    return {"C": C, "dt": dt, "nsteps": nsteps, "u_cell": u_cell,
+            "umax": umax, "mass_history": np.asarray(mass_history),
+            "frames": frame_paths, "darcy": darcy}
+
+# =============================================================================
+# 14. Error metrics (unchanged)
+# =============================================================================
+
+def compute_dcm_cm_error(c_dcm_dof, c_cm_dof, M_mass, phi):
+    diff = c_dcm_dof - c_cm_dof
+    l2 = math.sqrt(float(diff @ (M_mass @ diff)))
+    norm_cm = math.sqrt(float(c_cm_dof @ (M_mass @ c_cm_dof)))
+    rel_l2 = l2 / max(norm_cm, 1e-14)
+    linf = float(np.max(np.abs(diff)))
+    mass_dcm = float(np.sum(M_mass.diagonal() * c_dcm_dof))
+    mass_cm = float(np.sum(M_mass.diagonal() * c_cm_dof))
+    return {"l2": l2, "rel_l2": rel_l2, "linf": linf,
+            "mass_dcm": mass_dcm, "mass_cm": mass_cm,
+            "mass_abs_err": abs(mass_dcm - mass_cm),
+            "mass_rel_err": abs(mass_dcm - mass_cm)/(abs(mass_cm)+1e-14)}
+
+def plot_error_history(error_history, output_dir):
+    if not error_history: return ""
+    os.makedirs(output_dir, exist_ok=True)
+    csv_path = os.path.join(output_dir, "error_history.csv")
+    keys = ["time","l2","rel_l2","linf","mass_dcm","mass_cm","mass_abs_err","mass_rel_err"]
+    with open(csv_path, "w") as f:
+        f.write(",".join(keys)+"\n")
+        for row in error_history: f.write(",".join(str(row.get(k,"")) for k in keys)+"\n")
+    t = [row["time"] for row in error_history]
+    l2 = [row["l2"] for row in error_history]
+    rel_l2 = [row["rel_l2"] for row in error_history]
+    linf = [row["linf"] for row in error_history]
+    fig, axes = plt.subplots(1,2, figsize=(14,5.0))
+    axes[0].semilogy(t, l2, "o-", markersize=2, label="L2")
+    axes[0].semilogy(t, rel_l2, "s-", markersize=2, label="rel L2")
+    axes[0].semilogy(t, linf, "^-", markersize=2, label="Linf")
+    axes[0].set_xlabel("time"); axes[0].set_ylabel("error")
+    axes[0].grid(True, alpha=0.3); axes[0].legend()
+    mass_dcm = [row["mass_dcm"] for row in error_history]
+    mass_cm = [row["mass_cm"] for row in error_history]
+    axes[1].plot(t, mass_dcm, "o-", markersize=2, label="DCM mass")
+    axes[1].plot(t, mass_cm, "s-", markersize=2, label="CM mass")
+    axes[1].set_xlabel("time"); axes[1].set_ylabel("total mass")
+    axes[1].grid(True, alpha=0.3); axes[1].legend()
+    fig.tight_layout(); path = os.path.join(output_dir, "error_history.png")
+    fig.savefig(path, dpi=200); plt.close(fig)
+    return path
+
+def save_summary_csv(output_dir, trans, tag=""):
+    os.makedirs(output_dir, exist_ok=True)
+    suffix = f"_{tag}" if tag else ""
+    path = os.path.join(output_dir, f"transport_summary{suffix}.csv")
+    mass_history = np.asarray(trans["mass_history"])
+    with open(path, "w") as f:
+        f.write("t,total_concentration_mass,max_concentration\n")
+        for t, mass, cmax in mass_history: f.write(f"{t},{mass},{cmax}\n")
+    return path
+
+# =============================================================================
+# 15. Main experiment runner (modified)
+# =============================================================================
+
+def run_dcm_experiment(
+    n=256, T_end=1.0, every_vis=100, output_dir="dcm_quarter_five_spot_results",
+    d_m=1e-4, phi=1.0, dt=0.0005, mu_resident=0.6, mu_injected=1.2,
+    viscosity_update_every=10, error_every=10,
+    pinn_hidden_dim=64, pinn_activation="tanh", pinn_lr=5e-4,
+    pinn_epochs_init=35000, pinn_epochs_ncm=15000, pinn_epochs_sync=400,
+    run_traditional_cm=True,
+    channel_K=100.0, channel_width=0.05,
+):
+    # Fixed injection and production points
+    inj_point = (0.25, 0.25)
+    prod_point = (0.75, 0.75)
+
+    os.makedirs(output_dir, exist_ok=True)
+    dcm_frames_dir = os.path.join(output_dir, "frames_dcm")
+    cm_frames_dir = os.path.join(output_dir, "frames_cm")
+    comparisons_dir = os.path.join(output_dir, "comparisons")
+
+    print("="*70)
+    print("Creating problem data (straight channel, quarter five‑spot) ...")
+    print(f"Injection: {inj_point}   Production: {prod_point}")
+    print(f"Channel K = {channel_K}, width = {channel_width}")
+    print("="*70)
+
+    # Create problem data for DCM
+    pde_dcm = default_point_source_problem(
+        L=1.0, phi=phi, d_m=d_m, mu_resident=mu_resident, mu_injected=mu_injected,
+        inj_point=inj_point, prod_point=prod_point,
+        channel_K=channel_K, channel_width=channel_width
+    )
+    # Separate PDE for CM (to avoid shared mutable state)
+    pde_cm = default_point_source_problem(
+        L=1.0, phi=phi, d_m=d_m, mu_resident=mu_resident, mu_injected=mu_injected,
+        inj_point=inj_point, prod_point=prod_point,
+        channel_K=channel_K, channel_width=channel_width
+    )
+
+    node, elem = make_quad_mesh(n, n, L=1.0)
+    mesh = build_mesh_data(node, elem)
+
+    print(f"Mesh: {n}x{n} = {len(mesh.elem)} elements, {mesh.node.shape[0]} nodes")
+    print(f"Time: T_end={T_end}, dt={dt}, steps={max(1,int(math.ceil(T_end/dt)))}")
+
+    # Initial Darcy solve (c=0)
+    print("\n[Stage 1] Solving initial Darcy flow ...")
+    C0 = pde_dcm.c_initial(mesh.node)
+    pde_dcm.concentration_sampler = nodal_interpolator(mesh.node, C0)
+    pde_cm.concentration_sampler = nodal_interpolator(mesh.node, C0)
+    darcy_initial = solve_darcy_mixed_vem(mesh, pde_dcm)
+
+    pv_path = plot_permeability_velocity(mesh, pde_dcm, darcy_initial, output_dir)
+    print(f"  Permeability + velocity plot: {pv_path}")
+
+    # Initialize PINN
+    print("\n[Stage 2] Initializing PINN ...")
+    dof_pts = mesh.node.copy()
+    net_c = PINNConcentrationNet(hidden_dim=pinn_hidden_dim, activation=pinn_activation, seed=42).to(device)
+    optimizer_c = optim.Adam(net_c.parameters(), lr=pinn_lr)
+    dof_pts_t = _to_torch(dof_pts)
+    C0_t = torch.zeros((dof_pts.shape[0],1), dtype=torch.float32).to(device)
+    loss_init = _train_pinn_network(net_c, optimizer_c, dof_pts_t, C0_t, pinn_epochs_init)
+    print(f"  Initial fit MSE: {loss_init:.3e}")
+
+    # Run DCM
+    print("\n[Stage 3] Running DCM transport solver ...")
+    result_dcm = solve_transport_dcm_vem(
+        mesh=mesh, pde=pde_dcm, darcy=darcy_initial,
+        T_end=T_end, dt=dt, every_vis=every_vis,
+        output_dir=dcm_frames_dir,
+        viscosity_update_every=viscosity_update_every,
+        net_c=net_c, optimizer_c=optimizer_c,
+        epochs_ncm=pinn_epochs_ncm, epochs_sync=pinn_epochs_sync,
+        source_point=np.array(inj_point)
+    )
+    csv_dcm = save_summary_csv(output_dir, result_dcm, tag="dcm")
+
+    result_cm = None
+    error_history = []
+    if run_traditional_cm:
+        print("\n[Stage 4] Running traditional CM transport solver ...")
+        result_cm = solve_transport_characteristic_vem(
+            mesh=mesh, pde=pde_cm, darcy=darcy_initial,
+            T_end=T_end, dt=dt, every_vis=every_vis,
+            output_dir=cm_frames_dir,
+            viscosity_update_every=viscosity_update_every,
+            source_point=np.array(inj_point)
+        )
+        csv_cm = save_summary_csv(output_dir, result_cm, tag="cm")
+
+        print("\n[Stage 5] Computing DCM vs CM error metrics ...")
+        scalar = assemble_scalar_vem(mesh, d_m)
+        M_mass = scalar.M
+        c_dcm_final = predict_numpy(net_c, dof_pts).reshape(-1)
+        c_cm_final = result_cm["C"]
+        final_metrics = compute_dcm_cm_error(c_dcm_final, c_cm_final, M_mass, phi)
+        final_metrics["time"] = T_end; final_metrics["step"] = result_dcm["nsteps"]
+        error_history.append(final_metrics)
+
+        comparison_path = plot_concentration_comparison(
+            mesh, c_dcm_final, c_cm_final,
+            T_end, result_dcm["nsteps"], output_dir, pde_dcm, metrics=final_metrics
+        )
+        plot_error_history(error_history, output_dir)
+
+    # Summary
+    print("\n" + "="*70)
+    print("Experiment finished.")
+    print(f"  max |u_h| (DCM) = {result_dcm['umax']:.6e}")
+    print(f"  DCM summary CSV = {csv_dcm}")
+    if result_cm is not None:
+        print(f"  CM summary CSV  = {csv_cm}")
+        m = error_history[-1]
+        print(f"  Final L2 error  = {m['l2']:.6e}")
+        print(f"  Final rel L2    = {m['rel_l2']:.6e}")
+        print(f"  Final Linf      = {m['linf']:.6e}")
+        print(f"  Mass DCM        = {m['mass_dcm']:.6e},  Mass CM = {m['mass_cm']:.6e}")
+    return mesh, result_dcm, result_cm, net_c, error_history
+
+# =============================================================================
+# 16. Entry point
+# =============================================================================
+
+if __name__ == "__main__":
+    run_dcm_experiment(
+        n=128,                         # lower resolution for faster test
+        T_end=2,
+        every_vis=20,
+        output_dir="results_straight_channel",
+        dt=0.01,
+        viscosity_update_every=10,
+        pinn_epochs_init=35000,       # reduced epochs for demo
+        pinn_epochs_ncm=15000,
+        pinn_epochs_sync=400,
+        channel_K=1000.0,
+        channel_width=0.01,
+        run_traditional_cm=True,
+    )

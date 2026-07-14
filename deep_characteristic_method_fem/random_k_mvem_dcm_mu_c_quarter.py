@@ -1814,11 +1814,11 @@ if __name__ == "__main__":
     run_dcm_experiment(
         n=256,
         T_end=1,
-        every_vis=50,
+        every_vis=100,
         output_dir="random_k_mvem_dcm_mu_c_quarter_results",
         d_m=1e-4,
         phi=1.0,
-        dt=0.001,
+        dt=0.0005,
         mu_resident=0.6,
         mu_injected=1.2,
         viscosity_update_every=10,
