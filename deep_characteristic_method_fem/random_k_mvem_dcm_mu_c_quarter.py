@@ -66,7 +66,7 @@ print(f"Using device: {device}")
 # Adaptive Sampling Configuration (from dcm_fem_multi_pinn_adptive.py)
 # ==========================================
 USE_ADAPTIVE_SAMPLING = True           # True: adaptive sampling, False: uniform
-ADAPTIVE_SAMPLE_FRACTION = 0.7         # Fraction of DOF points used for adaptive DCM training
+ADAPTIVE_SAMPLE_FRACTION = 0.5        # Fraction of DOF points used for adaptive DCM training
 ADAPTIVE_UNIFORM_FRACTION = 0.15       # Fraction of DOF points used for uniform background sampling
 
 Array = np.ndarray
@@ -1151,7 +1151,8 @@ class PINNConcentrationNet(nn.Module):
         self.net = nn.Sequential(
             nn.Linear(2, hidden_dim), act(),
             nn.Linear(hidden_dim, hidden_dim), act(),
-            nn.Linear(hidden_dim, 1), nn.Sigmoid(),
+            nn.Linear(hidden_dim, hidden_dim), nn.GELU(),
+            nn.Linear(hidden_dim, 1)
         )
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
@@ -1811,26 +1812,26 @@ def run_dcm_experiment(
 if __name__ == "__main__":
     # Run with default parameters — edit these directly to customise.
     run_dcm_experiment(
-        n=100,
-        T_end=2,
-        every_vis=5,
+        n=256,
+        T_end=1,
+        every_vis=50,
         output_dir="random_k_mvem_dcm_mu_c_quarter_results",
         d_m=1e-4,
         phi=1.0,
-        dt=0.005,
+        dt=0.001,
         mu_resident=0.6,
         mu_injected=1.2,
-        viscosity_update_every=5,
-        error_every=5,
+        viscosity_update_every=10,
+        error_every=10,
         perm_noise_grid_res=150,
         perm_noise_octaves=60,
         perm_noise_base_sigma=50.0,
         perm_noise_seed=42,
         pinn_hidden_dim=64,
-        pinn_activation="relu",
+        pinn_activation="tanh",
         pinn_lr=5e-4,
-        pinn_epochs_init=30000,
-        pinn_epochs_ncm=12000,
-        pinn_epochs_sync=350,
+        pinn_epochs_init=35000,
+        pinn_epochs_ncm=15000,
+        pinn_epochs_sync=400,
         run_traditional_cm=True,
     )
