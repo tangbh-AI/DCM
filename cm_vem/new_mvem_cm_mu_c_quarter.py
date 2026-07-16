@@ -1,16 +1,22 @@
 """
-pure_mvem_char_vem.py
+pure_mvem_char_vem.py  (modified characteristic method)
 
-Pure-Python lowest-order mixed VEM (mVEM) Darcy solver + traditional
-characteristic method + self-coded linear conforming VEM concentration solver.
+Pure-Python lowest-order mixed VEM (mVEM) Darcy solver + simplified
+characteristic method (directional derivative) + self-coded linear
+conforming VEM concentration solver.
 
-Modified version: 
+Modified version:
   - g = 0 (no‑flux boundary everywhere)
   - Point source f=+1 at (0,0.5), point sink f=-1 at (1,0.5)
   - Concentration source s = (1-c) at (0,0.5), zero elsewhere
   - All other settings unchanged (permeability, viscosity law, etc.)
 
-Dependencies: numpy, scipy, matplotlib.
+Characteristics are now computed using:
+    ψ = √(φ² + |u|²)
+    ∂c/∂τ ≈ (c(x,t^{n+1}) - c(x',t^{n})) / Δτ
+with Δτ = (ψ/φ) Δt, so that the backward displacement is
+    x' = x - (u/φ) Δt
+using a single Euler step.  No RK4 is used.
 """
 
 from __future__ import annotations
@@ -244,10 +250,7 @@ class ProblemData:
     mu_resident: float = 1.0
     mu_injected: float = 0.2
     concentration_sampler: Optional[Callable[[Array], Array]] = None
-    # Point source/sink for Darcy and concentration
     point_source_strengths: Optional[Dict[Tuple[float, float], float]] = None
-    # For concentration: we need a mapping (point) -> function of c
-    # We will handle this inside the transport solver directly.
 
 
 def channel_permeability_scalar(pts: Array) -> Array:
@@ -344,8 +347,9 @@ def default_point_source_problem(
         mu_resident=mu_resident,
         mu_injected=mu_injected,
         point_source_strengths={
-            (0.0, 0.5):  0.1,   # source
-            (1.0, 0.5): -0.1    # sink
+
+            (0.0, 0.5):  0.05,   # source
+            (1.0, 0.5): -0.05    # sink
         }
     )
 
@@ -582,7 +586,7 @@ def projected_velocity_at_cell_centers(result: DarcyResult) -> Array:
 
 
 # -----------------------------------------------------------------------------
-# Velocity sampling and characteristic tracing
+# Velocity sampling (still used for characteristics)
 # -----------------------------------------------------------------------------
 
 def cell_center_sampler(mesh: MeshData, values: Array) -> Callable[[Array], Array]:
@@ -613,17 +617,24 @@ def cell_center_sampler(mesh: MeshData, values: Array) -> Callable[[Array], Arra
     return sample
 
 
-def departure_points_rk4(points: Array, velocity: Callable[[Array], Array], dt: float, phi: float, L: float = 1.0) -> Array:
+# -----------------------------------------------------------------------------
+# Modified characteristic tracing: directional derivative approach
+# -----------------------------------------------------------------------------
+def departure_points_simple(points: Array, velocity: Callable[[Array], Array],
+                            dt: float, phi: float, L: float = 1.0) -> Array:
+    """
+    Compute departure points using the directional derivative idea:
+        x' = x - (u(x)/phi) * dt
+    using a single Euler step.  No RK4.
+    """
     x0 = np.asarray(points, dtype=float)
-    def a(p): return velocity(p) / phi
-    k1 = a(x0)
-    k2 = a(x0 - 0.5 * dt * k1)
-    k3 = a(x0 - 0.5 * dt * k2)
-    k4 = a(x0 - dt * k3)
-    dep = x0 - (dt / 6.0) * (k1 + 2*k2 + 2*k3 + k4)
+    u_at_x0 = velocity(x0)                     # velocity at each node
+    dep = x0 - (u_at_x0 / phi) * dt
+    # Clamp to domain
     dep[:, 0] = np.clip(dep[:, 0], 0.0, L)
     dep[:, 1] = np.clip(dep[:, 1], 0.0, L)
     return dep
+
 
 # -----------------------------------------------------------------------------
 # Self-coded linear conforming VEM for concentration
@@ -791,7 +802,6 @@ def solve_transport_characteristic_vem(mesh: MeshData, pde: ProblemData, darcy: 
                                        output_dir: str = "outputs_channel_mvem/frames",
                                        viscosity_update_every: int = 20) -> Dict[str, object]:
     scalar = assemble_scalar_vem(mesh, pde.d_m)
-    h = math.sqrt(np.mean(mesh.area))
 
     C = pde.c_initial(mesh.node)
     # No Dirichlet condition on concentration (all boundaries are zero‑flux for c)
@@ -815,18 +825,16 @@ def solve_transport_characteristic_vem(mesh: MeshData, pde: ProblemData, darcy: 
         umax = max(float(np.max(speed)), 1e-14)
         vel = cell_center_sampler(mesh, u_cell)
 
-    # nsteps = max(1, int(math.ceil(T_end / dt0)))
     nsteps = max(1, int(math.ceil(T_end / dt)))
 
     # Pre‑compute diffusion operator M and K, and set up linear system for implicit Euler
-    A = pde.phi * scalar.M + dt * scalar.K
-    solve_free = factorized(A.tocsc())  # no Dirichlet nodes → factorize the whole matrix
+    A_mat = pde.phi * scalar.M + dt * scalar.K
+    solve_free = factorized(A_mat.tocsc())   # whole matrix, no Dirichlet nodes
 
     # Point source location for concentration: (0.0, 0.5)
     source_point = np.array([0.0, 0.5])
     source_cell = find_cell_containing_point(mesh, source_point)
     source_cell_nodes = np.array(mesh.elem[source_cell], dtype=int)
-    # We will distribute the point source (1 - c_local) equally to the cell's vertices
     n_loc = len(source_cell_nodes)
 
     frame_paths: List[str] = []
@@ -836,17 +844,22 @@ def solve_transport_characteristic_vem(mesh: MeshData, pde: ProblemData, darcy: 
     mass_history: List[Tuple[float, float, float]] = []
     for n in tqdm(range(1, nsteps + 1), desc="Transport time stepping"):
         t_np1 = n * dt
-        dep = departure_points_rk4(mesh.node, vel, dt, pde.phi, L=pde.L)
+
+        # -----------------------------------------------------------------
+        #  New characteristic tracing using directional derivative
+        # -----------------------------------------------------------------
+        # departure points x' = x - (u(x)/phi) * dt   (single Euler step)
+        dep = departure_points_simple(mesh.node, vel, dt, pde.phi, L=pde.L)
+
+        # C_old at departure points via interpolation
         C_old = nodal_interpolator(mesh.node, C)(dep)
 
         # Build right‑hand side: phi * M * C_old + dt * F_point
         rhs = pde.phi * (scalar.M @ C_old)
 
         # Add point source s = (1 - c(x_source, t_n)) * strength
-        # We use the concentration at the source point from the previous time step C
         c_at_source = float(nodal_interpolator(mesh.node, C)(source_point.reshape(1, 2))[0])
-        source_strength = 1.0 - c_at_source  # s = (1-c)
-        # Distribute this strength to the vertices of the source cell
+        source_strength = 1.0 - c_at_source   # s = (1-c)
         rhs[source_cell_nodes] += dt * source_strength / n_loc
 
         C_new = solve_free(rhs)
@@ -878,15 +891,15 @@ def save_summary_csv(output_dir: str, trans: Dict[str, object]) -> str:
     return path
 
 
-def run_experiment(n: int = 64,
-                   T_end: float = 1.2,
-                   every_vis: int = 10,
-                   output_dir: str = "outputs_point_source",
+def run_experiment(n: int = 128,
+                   T_end: float = 5.0,
+                   every_vis: int = 8,
+                   output_dir: str = "point_source_results",
                    d_m: float = 1e-4,
                    phi: float = 0.1,
                    dt: float = 0.01,
-                   mu_resident: float = 1.0,
-                   mu_injected: float = 0.2,
+                   mu_resident: float = 0.6,
+                   mu_injected: float = 1.2,
                    viscosity_update_every: int = 10):
     """Run point‑source driven miscible displacement experiment."""
     os.makedirs(output_dir, exist_ok=True)
@@ -938,11 +951,11 @@ if __name__ == "__main__":
     # Run the point‑source experiment
     run_experiment(
         n=128,          # grid resolution
-        T_end=3,     # simulation end time
-        every_vis=8,   # save concentration plots every 10 steps
+        T_end=2,        # simulation end time
+        every_vis=8,    # save concentration plots every 8 steps
         output_dir="point_source_results",
         d_m=1e-4,
-        dt=0.001,
+        dt=0.01,
         phi=1,
         mu_resident=0.6,
         mu_injected=1.2,
