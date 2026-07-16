@@ -2349,9 +2349,9 @@ def main() -> None:
 
     # 网格、时间与输出
     n = 128                            # x、y 方向网格单元数
-    T_end = 1.0                        # 终止时间
+    T_end = 2.0                        # 终止时间
     dt = 1e-2                          # 时间步长
-    every_vis = 5                    # 每隔多少步保存一次可视化；0 表示不保存
+    every_vis = 10                    # 每隔多少步保存一次可视化；0 表示不保存
     output_dir = "multi_ad_random_dcm_vem_results"
     run_traditional_cm = True          # 是否运行传统 mixed-VEM + CM 对照分支
 
