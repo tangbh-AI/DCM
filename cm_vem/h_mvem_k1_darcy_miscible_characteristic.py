@@ -1,55 +1,79 @@
 """
-k=1 mixed virtual element method (mVEM) for the Darcy part of a
+k=1 mixed virtual element method (mVEM) for the Darcy subsystem of a
 Darcy--miscible-transport manufactured test.
 
-The coupled model on Omega=(0,1)^2 is written as
+The model on Omega=(0,1)^2 is
 
-    K^{-1} u + grad(p) = g                         in Omega,
-    div(u)              = f                         in Omega,
-    phi*c_t + div(u*c - d_c*grad(c)) = q_c         in Omega x (0,T],
+    K^{-1} u + grad(p) = g                              in Omega,
+    div(u)              = f                              in Omega,
+    phi*c_t + u.grad(c) - div(D grad(c)) = s             in Omega x (0,T].
 
-with the Darcy conditions
-
-    u.n              = u_exact.n on boundary(Omega),
-    integral_Omega p = 0,
-
-and, for later concentration discretizations, the exact concentration supplies
-its initial value and Dirichlet boundary value.  This program solves only the
-Darcy subsystem.  The Darcy coefficients are independent of concentration,
-so the current coupling is one-way: u transports c, but c does not modify K,
-g, or f.
+Only the Darcy subsystem is solved in this program.  The concentration exact
+solution, its derivatives, characteristic derivative, initial/boundary data,
+and manufactured source are supplied for a later characteristic-method
+transport discretization.  At this stage K, g, and f do not depend on c.
 
 The strongly anisotropic permeability is
 
     K = diag(1,1000).
 
-Choose the manufactured Darcy fields
+Choose the Darcy manufactured fields
 
     psi = sin(pi*x) + 10^{-3} sin(pi*y),
     u   = K grad(psi)
         = (pi*cos(pi*x), pi*cos(pi*y)),
     p   = x^2-y^2.
 
-Thus both velocity components are nonzero functions.  The Darcy data are
+Thus both velocity components are nonzero functions, and
 
-    f = div(u)
-      = -pi^2[sin(pi*x)+sin(pi*y)],
+    f = div(u) = -pi^2[sin(pi*x)+sin(pi*y)],
 
     g = K^{-1}u + grad(p)
       = (pi*cos(pi*x)+2*x,
          10^{-3}*pi*cos(pi*y)-2*y).
 
-For the concentration equation choose
+For the concentration equation take the present diffusion tensor to be
+isotropic and constant,
 
-    c(x,y,t) = exp(-lambda_c*t) sin(pi*x) sin(pi*y),
+    D = d_c I,    d_c = 10^{-2},
 
-and define q_c exactly from the conservative transport equation.  With scalar
-constant diffusion d_c,
+and choose the smooth manufactured concentration
 
-    q_c = phi*c_t + u.grad(c) + c*div(u) - d_c*Delta(c).
+    c(x,y,t) = 16 exp(-lambda_c*t) x(1-x)y(1-y).
 
-The exact concentration lies in [0,1] for t>=0 and vanishes on the boundary.
-It is provided for future use; no concentration matrix is assembled here.
+It satisfies 0<=c<=1 for t>=0 and c=0 on the whole boundary.  Set
+
+    X=x(1-x),  Y=y(1-y),  E=exp(-lambda_c*t).
+
+Then
+
+    c_t     = -lambda_c*c,
+    grad(c) = 16 E ((1-2x)Y, X(1-2y)),
+    Delta c = -32 E (X+Y),
+
+and the nonconservative manufactured source is
+
+    s = phi*c_t + u.grad(c) - d_c*Delta(c).
+
+For the characteristic formulation, parameterize the characteristic by time:
+
+    dX/dt = u(X,t)/phi.
+
+Define the (unnormalized) space-time characteristic direction
+
+    tau = (1, u_1/phi, u_2/phi),
+
+so that
+
+    partial c/partial tau = c_t + (u/phi).grad(c),
+
+and therefore
+
+    phi*partial c/partial tau - div(D grad(c)) = s.
+
+If a unit space-time direction is used instead, an additional factor
+sqrt(phi^2+|u|^2) must multiply the unit-direction derivative; hence the code
+uses the unnormalized characteristic derivative above.
 
 Because u=K grad(psi), its local first-order Taylor polynomial belongs to the
 computable projection space K grad(P2)/R.  The expected Darcy rates remain
@@ -98,8 +122,8 @@ class Config:
     potential_scale_x: float = 1.0
     potential_scale_y: float = 1.0e-3
 
-    # Parameters of the future conservative concentration equation
-    # phi*c_t + div(u*c - concentration_diffusion*grad(c)) = q_c.
+    # Parameters of the future nonconservative concentration equation
+    # phi*c_t + u.grad(c) - div(D grad(c)) = s, with D=d_c*I here.
     porosity: float = 0.25
     concentration_diffusion: float = 1.0e-2
     concentration_decay: float = 1.0
@@ -189,18 +213,17 @@ def momentum_source(x, y, cfg: Config) -> np.ndarray:
 
 
 # ----------------------------------------------------------------------
-# Exact concentration data for the future transport discretization
+# Exact concentration and characteristic data for future transport solve
 # ----------------------------------------------------------------------
 def exact_concentration(x, y, time, cfg: Config):
-    """c=exp(-lambda_c*t)*sin(pi*x)*sin(pi*y), with 0<=c<=1 for t>=0."""
+    """c=16*exp(-lambda*t)*x(1-x)y(1-y), with 0<=c<=1 for t>=0."""
     x, y, time = np.broadcast_arrays(
-        np.asarray(x), np.asarray(y), np.asarray(time)
+        np.asarray(x, dtype=float),
+        np.asarray(y, dtype=float),
+        np.asarray(time, dtype=float),
     )
-    return (
-        np.exp(-cfg.concentration_decay * time)
-        * np.sin(np.pi * x)
-        * np.sin(np.pi * y)
-    )
+    factor = 16.0 * np.exp(-cfg.concentration_decay * time)
+    return factor * x * (1.0 - x) * y * (1.0 - y)
 
 
 def exact_concentration_time_derivative(x, y, time, cfg: Config):
@@ -211,66 +234,123 @@ def exact_concentration_time_derivative(x, y, time, cfg: Config):
 def exact_concentration_gradient(x, y, time, cfg: Config) -> np.ndarray:
     """Exact spatial gradient grad(c)."""
     x, y, time = np.broadcast_arrays(
-        np.asarray(x), np.asarray(y), np.asarray(time)
+        np.asarray(x, dtype=float),
+        np.asarray(y, dtype=float),
+        np.asarray(time, dtype=float),
     )
-    factor = np.exp(-cfg.concentration_decay * time)
-    dc_dx = factor * np.pi * np.cos(np.pi * x) * np.sin(np.pi * y)
-    dc_dy = factor * np.pi * np.sin(np.pi * x) * np.cos(np.pi * y)
+    factor = 16.0 * np.exp(-cfg.concentration_decay * time)
+    x_shape = x * (1.0 - x)
+    y_shape = y * (1.0 - y)
+    dc_dx = factor * (1.0 - 2.0 * x) * y_shape
+    dc_dy = factor * x_shape * (1.0 - 2.0 * y)
     return np.stack((dc_dx, dc_dy), axis=-1)
 
 
+def exact_concentration_hessian(x, y, time, cfg: Config) -> np.ndarray:
+    """Exact Hessian of c; useful if D is later generalized to a tensor."""
+    x, y, time = np.broadcast_arrays(
+        np.asarray(x, dtype=float),
+        np.asarray(y, dtype=float),
+        np.asarray(time, dtype=float),
+    )
+    factor = 16.0 * np.exp(-cfg.concentration_decay * time)
+    x_shape = x * (1.0 - x)
+    y_shape = y * (1.0 - y)
+    c_xx = -2.0 * factor * y_shape
+    c_xy = factor * (1.0 - 2.0 * x) * (1.0 - 2.0 * y)
+    c_yy = -2.0 * factor * x_shape
+
+    hessian = np.empty(x.shape + (2, 2), dtype=float)
+    hessian[..., 0, 0] = c_xx
+    hessian[..., 0, 1] = c_xy
+    hessian[..., 1, 0] = c_xy
+    hessian[..., 1, 1] = c_yy
+    return hessian
+
+
 def exact_concentration_laplacian(x, y, time, cfg: Config):
-    """Exact spatial Laplacian Delta(c)."""
-    return -2.0 * np.pi**2 * exact_concentration(x, y, time, cfg)
+    """Exact Laplacian Delta(c)."""
+    hessian = exact_concentration_hessian(x, y, time, cfg)
+    return hessian[..., 0, 0] + hessian[..., 1, 1]
 
 
-def concentration_advective_flux(x, y, time, cfg: Config) -> np.ndarray:
-    """Exact advective concentration flux u*c."""
-    c = np.asarray(exact_concentration(x, y, time, cfg))
-    return exact_velocity(x, y, cfg) * c[..., None]
+def concentration_diffusion_operator(x, y, time, cfg: Config):
+    """div(D grad(c)); currently D=d_c*I is constant and isotropic."""
+    return cfg.concentration_diffusion * exact_concentration_laplacian(
+        x, y, time, cfg
+    )
+
+
+def characteristic_transport_velocity(x, y, cfg: Config) -> np.ndarray:
+    """Spatial characteristic velocity dX/dt=u/phi."""
+    if cfg.porosity <= 0.0:
+        raise ValueError("porosity must be positive for characteristics.")
+    return exact_velocity(x, y, cfg) / cfg.porosity
+
+
+def characteristic_spacetime_direction(x, y, cfg: Config) -> np.ndarray:
+    """Unnormalized space-time direction tau=(1,u_1/phi,u_2/phi)."""
+    transport_velocity = characteristic_transport_velocity(x, y, cfg)
+    ones = np.ones(transport_velocity.shape[:-1], dtype=float)
+    return np.concatenate((ones[..., None], transport_velocity), axis=-1)
+
+
+def exact_concentration_characteristic_derivative(x, y, time, cfg: Config):
+    """c_tau=c_t+(u/phi).grad(c), with time as characteristic parameter."""
+    c_t = exact_concentration_time_derivative(x, y, time, cfg)
+    grad_c = exact_concentration_gradient(x, y, time, cfg)
+    transport_velocity = characteristic_transport_velocity(x, y, cfg)
+    return c_t + np.sum(transport_velocity * grad_c, axis=-1)
+
+
+def concentration_advective_term(x, y, time, cfg: Config):
+    """Nonconservative convection term u.grad(c)."""
+    velocity = exact_velocity(x, y, cfg)
+    grad_c = exact_concentration_gradient(x, y, time, cfg)
+    return np.sum(velocity * grad_c, axis=-1)
 
 
 def concentration_diffusive_flux(x, y, time, cfg: Config) -> np.ndarray:
-    """Exact Fickian diffusive flux -d_c*grad(c)."""
+    """Fickian diffusive flux -D grad(c), with D=d_c*I."""
     return -cfg.concentration_diffusion * exact_concentration_gradient(
         x, y, time, cfg
     )
 
 
-def concentration_total_flux(x, y, time, cfg: Config) -> np.ndarray:
-    """Exact conservative transport flux u*c-d_c*grad(c)."""
-    return concentration_advective_flux(
-        x, y, time, cfg
-    ) + concentration_diffusive_flux(x, y, time, cfg)
-
-
 def concentration_source(x, y, time, cfg: Config):
-    """Manufactured source q_c for phi*c_t+div(u*c-d_c*grad(c))=q_c."""
-    c = exact_concentration(x, y, time, cfg)
+    """Manufactured s for phi*c_t+u.grad(c)-div(D grad(c))=s."""
     c_t = exact_concentration_time_derivative(x, y, time, cfg)
-    grad_c = exact_concentration_gradient(x, y, time, cfg)
-    laplace_c = exact_concentration_laplacian(x, y, time, cfg)
-    velocity = exact_velocity(x, y, cfg)
-    div_velocity = divergence_source(x, y, cfg)
+    convection = concentration_advective_term(x, y, time, cfg)
+    diffusion = concentration_diffusion_operator(x, y, time, cfg)
+    return cfg.porosity * c_t + convection - diffusion
 
-    convection = np.sum(velocity * grad_c, axis=-1)
+
+def concentration_source_characteristic(x, y, time, cfg: Config):
+    """Same source evaluated as phi*c_tau-div(D grad(c))."""
+    c_tau = exact_concentration_characteristic_derivative(x, y, time, cfg)
+    diffusion = concentration_diffusion_operator(x, y, time, cfg)
+    return cfg.porosity * c_tau - diffusion
+
+
+def concentration_manufactured_residual(x, y, time, cfg: Config):
+    """Pointwise residual; should be zero up to roundoff."""
     return (
-        cfg.porosity * c_t
-        + convection
-        + c * div_velocity
-        - cfg.concentration_diffusion * laplace_c
+        cfg.porosity
+        * exact_concentration_time_derivative(x, y, time, cfg)
+        + concentration_advective_term(x, y, time, cfg)
+        - concentration_diffusion_operator(x, y, time, cfg)
+        - concentration_source(x, y, time, cfg)
     )
 
 
 def initial_concentration(x, y, cfg: Config):
-    """Initial condition c(x,y,0)."""
+    """Initial condition c(x,y,0)=16*x(1-x)y(1-y)."""
     return exact_concentration(x, y, 0.0, cfg)
 
 
 def concentration_dirichlet_boundary(x, y, time, cfg: Config):
-    """Dirichlet boundary trace of the exact concentration (zero here)."""
+    """Dirichlet trace of the exact concentration; it is zero on boundary."""
     return exact_concentration(x, y, time, cfg)
-
 
 def gauss_legendre(order: int) -> Tuple[np.ndarray, np.ndarray]:
     if order < 1:
@@ -768,6 +848,24 @@ def convergence_study(
         raise ValueError("concentration_decay must be nonnegative.")
     results: List[Dict[str, float]] = []
 
+    # Algebraic check of the two equivalent source evaluations.
+    check_x = np.array([0.17, 0.43, 0.81])
+    check_y = np.array([0.29, 0.62, 0.74])
+    check_t = np.array([0.0, 0.2, 0.7])
+    source_difference = np.max(
+        np.abs(
+            concentration_source(check_x, check_y, check_t, cfg)
+            - concentration_source_characteristic(
+                check_x, check_y, check_t, cfg
+            )
+        )
+    )
+    if source_difference > 1.0e-12:
+        raise RuntimeError(
+            "Characteristic and Eulerian concentration sources disagree: "
+            f"{source_difference:.3e}"
+        )
+
     print(f"Sparse solver: {SOLVER_NAME}")
     print(f"K =\n{cfg.permeability}")
     print(f"anisotropy ratio cond(K) = {np.linalg.cond(cfg.permeability):.1f}")
@@ -777,7 +875,8 @@ def convergence_study(
     )
     print(
         "Concentration data prepared but not solved: "
-        "c=exp(-lambda_c*t)*sin(pi*x)*sin(pi*y)."
+        "phi*c_t+u.grad(c)-div(D grad(c))=s, "
+        "c=16*exp(-lambda_c*t)*x(1-x)*y(1-y)."
     )
     print(
         f"{'nodes':>7s} {'cells':>9s} {'h':>11s} "
