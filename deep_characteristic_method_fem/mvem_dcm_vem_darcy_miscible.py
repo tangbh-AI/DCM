@@ -96,7 +96,6 @@ import matplotlib.pyplot as plt
 import numpy as np
 from scipy.sparse import bmat, coo_matrix, csr_matrix
 from scipy.sparse.linalg import splu, spsolve as scipy_spsolve
-from types import SimpleNamespace
 
 try:
     import pypardiso
@@ -129,8 +128,8 @@ class Config:
 
     # Parameters of the future nonconservative concentration equation
     # phi*c_t + u.grad(c) - div(D grad(c)) = s, with D=d_c*I here.
-    porosity: float = 0.25
-    concentration_diffusion: float = 1.0e-2
+    porosity: float = 1
+    concentration_diffusion: float = 1.0e-4
     concentration_decay: float = 1.0
 
     stabilization_scale: float = 1.0
@@ -2042,7 +2041,7 @@ class DeepCharacteristicConfig:
     # are retained for ablation studies.
     characteristic_integrator: str = "rk4"
 
-    seed: int = 20260718
+    seed: int = 42
     device: str = "auto"  # auto, cpu, cuda
     dtype: str = "float64"  # float32 or float64
     verbose_training: bool = False
@@ -2137,6 +2136,15 @@ class DeepCharacteristicTransport:
         self.training_points = np.vstack((self.vertex_points, self.interior_training_points))
 
         self.current_network = self._new_network()
+        # Keep one Adam optimizer for the complete DCM simulation.  When the
+        # algorithm warm-starts a cloned network, _bind_optimizer_to_network()
+        # transfers Adam's accumulated first/second moments to the clone rather
+        # than constructing a fresh optimizer.
+        self.optimizer = torch.optim.Adam(
+            self.current_network.parameters(),
+            lr=self.cfg.learning_rate,
+            weight_decay=self.cfg.weight_decay,
+        )
         self.initial_sync_loss = np.nan
 
     @staticmethod
@@ -2164,6 +2172,45 @@ class DeepCharacteristicTransport:
         if source is not None and self.cfg.warm_start:
             network.load_state_dict(_copy.deepcopy(source.state_dict()))
         return network
+
+    def _bind_optimizer_to_network(self, network: ConcentrationMLP) -> None:
+        """Rebind the persistent Adam optimizer while preserving its state.
+
+        The DCM algorithm creates warm-started network clones for the advection
+        and synchronization stages.  Adam stores its moments using Parameter
+        objects as keys, so those states must be moved from the old Parameter
+        objects to the corresponding Parameters of each clone.
+        """
+        new_parameters = list(network.parameters())
+        offset = 0
+
+        for group in self.optimizer.param_groups:
+            old_parameters = list(group["params"])
+            count = len(old_parameters)
+            replacement = new_parameters[offset : offset + count]
+            if len(replacement) != count:
+                raise RuntimeError(
+                    "Cannot preserve Adam state: network parameter count changed."
+                )
+
+            for old_parameter, new_parameter in zip(old_parameters, replacement):
+                if old_parameter.shape != new_parameter.shape:
+                    raise RuntimeError(
+                        "Cannot preserve Adam state: network parameter shape changed."
+                    )
+                if old_parameter is not new_parameter and old_parameter in self.optimizer.state:
+                    self.optimizer.state[new_parameter] = self.optimizer.state.pop(
+                        old_parameter
+                    )
+
+            group["params"] = replacement
+            offset += count
+
+        if offset != len(new_parameters):
+            raise RuntimeError(
+                "Cannot preserve Adam state: optimizer parameter groups do not "
+                "match the network."
+            )
 
     def _cell_gauss_points(self, order: int) -> np.ndarray:
         points_1d, _ = gauss_legendre(order)
@@ -2222,19 +2269,15 @@ class DeepCharacteristicTransport:
         network.train()
         x = self._tensor(points)
         y = self._tensor(targets)
-        optimizer = torch.optim.Adam(
-            network.parameters(),
-            lr=self.cfg.learning_rate,
-            weight_decay=self.cfg.weight_decay,
-        )
+        self._bind_optimizer_to_network(network)
 
-        best_loss = np.inf
-        best_state = _copy.deepcopy(network.state_dict())
-        stale = 0
         last_loss = np.inf
 
+        # Run the complete requested epoch budget.  No early stopping and no
+        # best-state rollback are applied, matching the continuous-training
+        # behavior used by code B.
         for epoch in range(1, epochs + 1):
-            optimizer.zero_grad(set_to_none=True)
+            self.optimizer.zero_grad(set_to_none=True)
             prediction = network(x)
             data_loss = torch.mean((prediction - y) ** 2)
 
@@ -2243,26 +2286,16 @@ class DeepCharacteristicTransport:
             range_loss = torch.mean(lower_violation**2 + upper_violation**2)
             loss = data_loss + self.cfg.range_penalty * range_loss
             loss.backward()
-            optimizer.step()
+            self.optimizer.step()
 
             last_loss = float(loss.detach().cpu())
-            if last_loss + self.cfg.early_stopping_tolerance < best_loss:
-                best_loss = last_loss
-                best_state = _copy.deepcopy(network.state_dict())
-                stale = 0
-            else:
-                stale += 1
 
             if self.cfg.verbose_training and (
                 epoch == 1 or epoch == epochs or epoch % max(1, epochs // 5) == 0
             ):
                 print(f"    {label}: epoch={epoch:5d}, loss={last_loss:.6e}")
 
-            if stale >= self.cfg.early_stopping_patience:
-                break
-
-        network.load_state_dict(best_state)
-        return {"loss": float(best_loss), "epochs": float(epoch)}
+        return {"loss": float(last_loss), "epochs": float(epochs)}
 
     def initialize_from_vem(self, concentration: np.ndarray) -> Dict[str, float]:
         points, targets = self._synchronization_dataset(concentration)
@@ -2748,7 +2781,7 @@ def parse_dcm_arguments() -> argparse.Namespace:
         )
     )
     parser.add_argument("--cells", type=int, default=64)
-    parser.add_argument("--steps", type=int, default=20)
+    parser.add_argument("--steps", type=int, default=200)
     parser.add_argument("--final-time", type=float, default=1)
     parser.add_argument("--output-dir", type=Path, default=Path("dcm_output"))
     parser.add_argument("--plot-interval", type=int, default=5)
@@ -2757,7 +2790,7 @@ def parse_dcm_arguments() -> argparse.Namespace:
     parser.add_argument("--init-epochs", type=int, default=20000)
     parser.add_argument("--transport-epochs", type=int, default=10000)
     parser.add_argument("--sync-epochs", type=int, default=350)
-    parser.add_argument("--learning-rate", type=float, default=5.0e-4)
+    parser.add_argument("--learning-rate", type=float, default=1e-3)
     parser.add_argument(
         "--integrator", choices=("euler", "midpoint", "rk4"), default="rk4"
     )
