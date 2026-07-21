@@ -44,7 +44,7 @@ class Config:
     N: int = 129
 
     # Coupled miscible-displacement parameters
-    T_end: float = 1.0
+    T_end: float = 2.0
     dt: float = 1e-2
     phi: float = 1.0
     d_m: float = 1.0e-3
