@@ -2005,10 +2005,10 @@ USER_PARAMETERS = {
     # Spatial meshes.  Each value N means an N x N square mesh.
     # Keep the sequence strictly increasing.  Add more levels directly here,
     # for example: [4, 8, 12, 16, 24, 32].
-    "mesh_cells": [4, 8, 16, 32, 64],
+    "mesh_cells": [8, 16, 32, 64],
 
     # Final time of the coupled manufactured test.
-    "final_time": 0.025,
+    "final_time": 1,
 
     # Characteristic Euler stepping is first order in time.  To verify the
     # expected O(h^2) concentration spatial rate, use dt approximately C*h^2.
@@ -2016,7 +2016,7 @@ USER_PARAMETERS = {
     #   target_dt = time_step_factor * h**time_step_power
     #   steps     = ceil(final_time / target_dt)
     #   actual_dt = final_time / steps
-    "time_step_factor": 0.20,
+    "time_step_factor": 0.10,
     "time_step_power": 2.0,
     "minimum_time_steps": 1,
 
