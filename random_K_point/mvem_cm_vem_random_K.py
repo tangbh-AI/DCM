@@ -56,7 +56,7 @@ class Config:
     # Reproducible random multiscale permeability benchmark.
     # A multi-octave Gaussian-smoothed random multiplier in [k_min, k_max]
     # is modulated by the same sinuous channel envelope as the uploaded case.
-    permeability_value_min: float = 2.0
+    permeability_value_min: float = 1.0
     permeability_value_max: float = 1000.0
     permeability_offset: float = 1.0e-2
     permeability_random_grid_res: int = 150

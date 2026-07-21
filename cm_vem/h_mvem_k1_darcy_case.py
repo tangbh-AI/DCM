@@ -717,7 +717,7 @@ def plot_convergence(
 
 if __name__ == "__main__":
     configuration = Config()
-    convergence_results = convergence_study((9, 17, 33, 65), configuration)
+    convergence_results = convergence_study((9, 17, 33, 65, 129), configuration)
     output_dir = Path(__file__).resolve().parent
     save_results_csv(
         convergence_results, output_dir / "mvem_k1_case2_convergence.csv"
