@@ -46,13 +46,13 @@ from fealpy.vem import (
 class Config:
     # Domain [0,L]^2. N is the node count; N=257 gives 256^2 cells.
     L: float = 1.0
-    N: int = 257
+    N: int = 129
 
     # Coupled miscible-displacement parameters
-    T_end: float = 1.0
-    dt: float = 5.0e-4
+    T_end: float = 2.0
+    dt: float = 1e-2
     phi: float = 1.0
-    d_m: float = 1.0e-4
+    d_m: float = 1.0e-3
 
     # Quarter-power viscosity law: c=0 resident, c=1 injected fluid
     mu_resident: float = 0.6
@@ -110,7 +110,7 @@ class Config:
     concentration_upper_bound: float = 1.0
     bound_mass_tolerance: float = 1.0e-12
 
-    vis_every: int = 100
+    vis_every: int = 10
     make_interactive_plots: bool = False
     # Neural characteristic field parameters
     epochs_init: int = 35000
