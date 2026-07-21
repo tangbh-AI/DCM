@@ -113,10 +113,10 @@ class Config:
     vis_every: int = 10
     make_interactive_plots: bool = False
     # Neural characteristic field parameters
-    epochs_init: int = 35000
-    epochs_adv: int = 15000
-    epochs_sync: int = 400
-    lr_ncm: float = 5.0e-4
+    epochs_init: int = 60000
+    epochs_adv: int = 30000
+    epochs_sync: int = 1000
+    lr_ncm: float = 3.0e-4
 
     seed: int = 42
     device: str = "cuda" if torch.cuda.is_available() else "cpu"
