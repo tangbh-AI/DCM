@@ -1,0 +1,1556 @@
+"""mVEM + traditional CM + VEM solver for the same Darcy benchmark.
+
+The CM algorithm is unchanged.  This version saves the same standardized NPZ
+archive as the DCM program, enabling direct cross-device error comparison.
+"""
+
+import os
+import math
+from dataclasses import dataclass
+from typing import Callable, Optional, Tuple
+
+import numpy as np
+import matplotlib.pyplot as plt
+from tqdm.auto import tqdm
+from scipy.sparse import lil_matrix, csr_matrix, bmat, coo_matrix
+from scipy.sparse.linalg import spsolve
+
+from fealpy.mesh import QuadrangleMesh, PolygonMesh
+from fealpy.functionspace import ConformingScalarVESpace2d
+from fealpy.vem import (
+    LinearForm,
+    ScalarSourceIntegrator,
+)
+
+
+# ============================================================
+# 1. Configuration
+# ============================================================
+@dataclass
+class Config:
+    # Domain [0, L] x [0, L]
+    L: float = 1.0
+
+    # h = 1 / 64, so the number of grid nodes is 65.
+    N: int = 128
+
+    # Miscible displacement model parameters
+    T_end: float = 2.0
+    dt: float = 1e-2
+    phi: float = 1
+    kappa: float = 1.0
+    d_m: float = 1e-3
+    mu0: float = 0.9
+    mu1: float = 1.3
+
+    # Smooth injection/production wells
+    sigma: float = 0.05
+    Q: float = 0.1
+    inj_x: float = 0.25
+    inj_y: float = 0.25
+    prod_x: float = 0.75
+    prod_y: float = 0.75
+    c_inj: float = 1.0
+
+    # Traditional characteristic method (CM) output controls.
+    # data_save_every=1 stores every time level, including t=0.
+    data_save_every: int = 1
+    output_dir: str = "mvem_cm_vem_results"
+    concentration_filename: str = "mvem_cm_vem_concentration.npz"
+
+    # VEM parameters
+    vem_order: int = 1
+    vem_quad_order: int = 4
+    mass_stab_scale: float = 1.0
+
+    # Output
+    vis_every: int = 50
+    make_interactive_plots: bool = True
+
+    # Reproducibility
+    seed: int = 42
+
+
+CFG = Config()
+
+
+def _env_override(name, cast, default):
+    raw = os.getenv(name)
+    return default if raw is None else cast(raw)
+
+
+CFG.N = _env_override("VEM_CM_N", int, CFG.N)
+CFG.T_end = _env_override("VEM_CM_TEND", float, CFG.T_end)
+CFG.dt = _env_override("VEM_CM_DT", float, CFG.dt)
+CFG.phi = _env_override("VEM_CM_PHI", float, CFG.phi)
+CFG.kappa = _env_override("VEM_CM_KAPPA", float, CFG.kappa)
+CFG.d_m = _env_override("VEM_CM_DM", float, CFG.d_m)
+CFG.mu0 = _env_override("VEM_CM_MU0", float, CFG.mu0)
+CFG.mu1 = _env_override("VEM_CM_MU1", float, CFG.mu1)
+CFG.sigma = _env_override("VEM_CM_SIGMA", float, CFG.sigma)
+CFG.Q = _env_override("VEM_CM_Q", float, CFG.Q)
+CFG.data_save_every = _env_override("VEM_CM_DATA_SAVE_EVERY", int, CFG.data_save_every)
+CFG.output_dir = os.getenv("VEM_CM_OUTPUT_DIR", CFG.output_dir)
+CFG.concentration_filename = os.getenv(
+    "VEM_CM_CONCENTRATION_FILE", CFG.concentration_filename
+)
+CFG.vem_order = _env_override("VEM_CM_VEM_ORDER", int, CFG.vem_order)
+CFG.vem_quad_order = _env_override("VEM_CM_VEM_Q", int, CFG.vem_quad_order)
+CFG.mass_stab_scale = _env_override("VEM_CM_MASS_STAB", float, CFG.mass_stab_scale)
+CFG.vis_every = _env_override("VEM_CM_VIS_EVERY", int, CFG.vis_every)
+CFG.make_interactive_plots = bool(
+    int(os.getenv("VEM_CM_INTERACTIVE", "1" if CFG.make_interactive_plots else "0"))
+)
+
+
+# ============================================================
+# 2. Reproducibility
+# ============================================================
+def set_seed(seed: int):
+    np.random.seed(seed)
+
+
+set_seed(CFG.seed)
+
+# ============================================================
+# 3. Smooth double-well miscible displacement data
+# ============================================================
+L = CFG.L
+N = CFG.N
+h = L / (N - 1)
+num_steps = int(round(CFG.T_end / CFG.dt))
+
+
+def _gaussian_normalization_on_unit_square(x0: float, y0: float, sigma: float) -> float:
+    """Integral of exp(-r^2/(2 sigma^2)) over [0, 1]^2."""
+    s2 = math.sqrt(2.0) * sigma
+    factor = math.sqrt(math.pi / 2.0) * sigma
+    ix = factor * (math.erf((1.0 - x0) / s2) + math.erf(x0 / s2))
+    iy = factor * (math.erf((1.0 - y0) / s2) + math.erf(y0 / s2))
+    return ix * iy
+
+
+_GNORM_I = _gaussian_normalization_on_unit_square(CFG.inj_x, CFG.inj_y, CFG.sigma)
+_GNORM_P = _gaussian_normalization_on_unit_square(CFG.prod_x, CFG.prod_y, CFG.sigma)
+
+
+def gaussian_well_np(points, x0: float, y0: float, sigma: float, norm: float):
+    x = points[..., 0]
+    y = points[..., 1]
+    r2 = (x - x0) ** 2 + (y - y0) ** 2
+    return np.exp(-r2 / (2.0 * sigma ** 2)) / norm
+
+
+def qI_np(points):
+    return CFG.Q * gaussian_well_np(points, CFG.inj_x, CFG.inj_y, CFG.sigma, _GNORM_I)
+
+
+def qP_np(points):
+    return CFG.Q * gaussian_well_np(points, CFG.prod_x, CFG.prod_y, CFG.sigma, _GNORM_P)
+
+
+def q_total_np(points):
+    return qI_np(points) - qP_np(points)
+
+
+def mu_np(c):
+    """Viscosity law mu(c) on c in [0, 1], extended smoothly to numerical values."""
+    c = np.asarray(c, dtype=float)
+    ratio = (CFG.mu0 / CFG.mu1) ** 0.25
+    return CFG.mu0 * (ratio * c + (1.0 - c)) ** (-4.0)
+
+
+def mobility_np(c):
+    return CFG.kappa / mu_np(c)
+
+
+# ============================================================
+# 4. Mesh helpers
+# ============================================================
+def make_polygon_mesh_from_box(box, nx: int, ny: int):
+    """Create a polygon mesh from a structured quadrangle mesh."""
+    quad_mesh = QuadrangleMesh.from_box(box=box, nx=nx, ny=ny)
+    return PolygonMesh.from_mesh(quad_mesh)
+
+
+def to_numpy(a):
+    """Convert FEALPy backend arrays to NumPy arrays."""
+    if isinstance(a, np.ndarray):
+        return a
+    try:
+        return np.asarray(a)
+    except Exception:
+        return np.array(a)
+
+
+def get_cell_to_dof(space):
+    """Return cell-to-dof arrays for FEALPy VEM space."""
+    try:
+        c2d, loc = space.cell_to_dof()
+    except Exception:
+        c2d, loc = space.cell2dof, space.cell2dofLocation
+    return to_numpy(c2d).astype(np.int64), to_numpy(loc).astype(np.int64)
+
+
+def split_cell_dofs(space):
+    c2d, loc = get_cell_to_dof(space)
+    return np.split(c2d, loc[1:-1])
+
+
+def get_mesh_nodes(mesh):
+    try:
+        return to_numpy(mesh.entity("node"))
+    except Exception:
+        return to_numpy(mesh.node)
+
+
+def get_cell_measures(mesh, space=None):
+    if space is not None and hasattr(space, "cellmeasure"):
+        return to_numpy(space.cellmeasure).astype(float)
+    try:
+        return to_numpy(mesh.entity_measure("cell")).astype(float)
+    except Exception:
+        raise RuntimeError("Cannot get cell measures from the FEALPy mesh.")
+
+
+def get_cell_barycenters(mesh):
+    try:
+        return to_numpy(mesh.entity_barycenter("cell")).astype(float)
+    except Exception:
+        nodes = get_mesh_nodes(mesh)
+        try:
+            cell, loc = mesh.entity("cell")
+            cell = to_numpy(cell).astype(np.int64)
+            loc = to_numpy(loc).astype(np.int64)
+            cells = np.split(cell, loc[1:-1])
+            return np.array([nodes[c].mean(axis=0) for c in cells])
+        except Exception as exc:
+            raise RuntimeError("Cannot compute cell barycenters.") from exc
+
+
+def dof_points(space):
+    """Get interpolation/dof points. For p=1 VEM, these are mesh vertices."""
+    if hasattr(space, "interpolation_points"):
+        return to_numpy(space.interpolation_points()).astype(float)
+    return get_mesh_nodes(space.mesh).astype(float)
+
+
+def grid_values_from_points(points, values, N: int, L: float):
+    """Map nodal values on a structured box mesh back to an N x N grid."""
+    points = np.asarray(points)
+    values = np.asarray(values).reshape(-1)
+    grid = np.zeros((N, N), dtype=float)
+
+    xs = np.linspace(0.0, L, N)
+    ys = np.linspace(0.0, L, N)
+    for k, (px, py) in enumerate(points):
+        i = int(np.argmin(np.abs(xs - px)))
+        j = int(np.argmin(np.abs(ys - py)))
+        grid[i, j] = values[k]
+    return grid
+
+
+def sample_grid_bilinear(field, points, L: float):
+    """Bilinearly sample an N x N grid field at arbitrary points in [0, L]^2."""
+    field = np.asarray(field)
+    points = np.asarray(points)
+    N0, N1 = field.shape
+    assert N0 == N1, "Only square grids are supported."
+    N = N0
+    hx = L / (N - 1)
+
+    xp = np.clip(points[:, 0], 0.0, L) / hx
+    yp = np.clip(points[:, 1], 0.0, L) / hx
+
+    i0 = np.floor(xp).astype(int)
+    j0 = np.floor(yp).astype(int)
+    i0 = np.clip(i0, 0, N - 2)
+    j0 = np.clip(j0, 0, N - 2)
+    i1 = i0 + 1
+    j1 = j0 + 1
+
+    tx = xp - i0
+    ty = yp - j0
+
+    v00 = field[i0, j0]
+    v10 = field[i1, j0]
+    v01 = field[i0, j1]
+    v11 = field[i1, j1]
+
+    return (
+        (1.0 - tx) * (1.0 - ty) * v00
+        + tx * (1.0 - ty) * v10
+        + (1.0 - tx) * ty * v01
+        + tx * ty * v11
+    )
+
+
+# ============================================================
+# 5. VEM matrix assembly for Darcy and characteristic diffusion
+# ============================================================
+def assemble_vem_mass_matrix(space, mass_stab_scale: float = 1.0) -> csr_matrix:
+    """
+    Assemble a conforming scalar VEM mass matrix.
+
+    For p=1 this gives a stable nodal VEM mass matrix suitable for the
+    characteristic time-discrete problem.
+    """
+    gdof = space.number_of_global_dofs()
+    cdofs_list = split_cell_dofs(space)
+    cell_area = get_cell_measures(space.mesh, space)
+
+    M = lil_matrix((gdof, gdof), dtype=np.float64)
+
+    for icell, dofs in enumerate(cdofs_list):
+        PI0 = to_numpy(space.PI0[icell]).astype(float)
+        SM = to_numpy(space.SM[icell]).astype(float)
+        stab = to_numpy(space.stab[icell]).astype(float)
+
+        MK = PI0.T @ SM @ PI0
+        if mass_stab_scale != 0.0:
+            MK = MK + mass_stab_scale * cell_area[icell] * stab
+
+        for a_local, a_global in enumerate(dofs):
+            for b_local, b_global in enumerate(dofs):
+                M[a_global, b_global] += MK[a_local, b_local]
+
+    return M.tocsr()
+
+
+def assemble_vem_diffusion_matrix(
+    space,
+    cell_diffusion: Optional[np.ndarray] = None,
+) -> csr_matrix:
+    """
+    Assemble a scalar VEM diffusion matrix for
+
+        a(c, v) = integral D grad(c) · grad(v) dx.
+
+    The coefficient D is represented as a cellwise constant. If None,
+    coefficient 1 is used.
+    """
+    gdof = space.number_of_global_dofs()
+    cdofs_list = split_cell_dofs(space)
+    nc = len(cdofs_list)
+
+    if cell_diffusion is None:
+        cell_diffusion = np.ones(nc, dtype=float)
+    else:
+        cell_diffusion = np.asarray(cell_diffusion, dtype=float).reshape(nc)
+
+    K = lil_matrix((gdof, gdof), dtype=np.float64)
+
+    for icell, dofs in enumerate(cdofs_list):
+        PI1 = to_numpy(space.PI1[icell]).astype(float)
+        SS = to_numpy(space.SS[icell]).astype(float)
+        stab = to_numpy(space.stab[icell]).astype(float)
+
+        KK = PI1.T @ SS @ PI1 + stab
+        KK = cell_diffusion[icell] * KK
+
+        for a_local, a_global in enumerate(dofs):
+            for b_local, b_global in enumerate(dofs):
+                K[a_global, b_global] += KK[a_local, b_local]
+
+    return K.tocsr()
+
+
+def assemble_vem_source_vector(space, source_fun: Callable[[np.ndarray], np.ndarray], q: int = 4):
+    """Assemble VEM source vector using FEALPy LinearForm and ScalarSourceIntegrator."""
+    lform = LinearForm(space)
+    lform.add_integrator(ScalarSourceIntegrator(source_fun, q=q))
+    return to_numpy(lform.assembly()).astype(float)
+
+
+@dataclass
+class MVEMPolygonMeshData:
+    """Geometry and topology required by the lowest-order mixed VEM."""
+
+    nodes: np.ndarray
+    cells: list
+    edges: np.ndarray
+    cell_to_edges: list
+    cell_edge_sign0: list
+    boundary_edges: np.ndarray
+    centroids: np.ndarray
+    areas: np.ndarray
+    diameters: np.ndarray
+    node_shape: Tuple[int, int]
+
+
+def _polygon_signed_area(vertices: np.ndarray) -> float:
+    x = vertices[:, 0]
+    y = vertices[:, 1]
+    return 0.5 * float(np.dot(x, np.roll(y, -1)) - np.dot(y, np.roll(x, -1)))
+
+
+def _polygon_centroid(vertices: np.ndarray) -> Tuple[np.ndarray, float]:
+    """Return the area centroid and positive area of a simple CCW polygon."""
+    cross = (
+        vertices[:, 0] * np.roll(vertices[:, 1], -1)
+        - np.roll(vertices[:, 0], -1) * vertices[:, 1]
+    )
+    signed_area = 0.5 * float(np.sum(cross))
+    if signed_area <= 0.0:
+        raise ValueError("mVEM cells must be nondegenerate and counter-clockwise.")
+    cx = float(np.sum((vertices[:, 0] + np.roll(vertices[:, 0], -1)) * cross))
+    cy = float(np.sum((vertices[:, 1] + np.roll(vertices[:, 1], -1)) * cross))
+    centroid = np.array([cx, cy], dtype=float) / (6.0 * signed_area)
+    return centroid, signed_area
+
+
+def build_structured_mvem_mesh(L: float, N: int) -> MVEMPolygonMeshData:
+    """
+    Build the same (N-1) x (N-1) quadrilateral partition used by the example.
+
+    Global nodes are ordered by ``node_id = i*N + j`` with x-index ``i`` and
+    y-index ``j``.  Every cell is counter-clockwise.  Global edge orientation
+    is fixed from the smaller node number to the larger node number.
+    """
+    if N < 2:
+        raise ValueError("N must be at least 2.")
+
+    xs = np.linspace(0.0, L, N)
+    ys = np.linspace(0.0, L, N)
+    nodes = np.array([[xs[i], ys[j]] for i in range(N) for j in range(N)], dtype=float)
+
+    def node_id(i: int, j: int) -> int:
+        return i * N + j
+
+    cells = []
+    for i in range(N - 1):
+        for j in range(N - 1):
+            cells.append(
+                np.array(
+                    [
+                        node_id(i, j),
+                        node_id(i + 1, j),
+                        node_id(i + 1, j + 1),
+                        node_id(i, j + 1),
+                    ],
+                    dtype=np.int64,
+                )
+            )
+
+    edge_lookup = {}
+    edges = []
+    edge_counts = []
+    cell_to_edges = []
+    cell_edge_sign0 = []
+    centroids = np.zeros((len(cells), 2), dtype=float)
+    areas = np.zeros(len(cells), dtype=float)
+    diameters = np.zeros(len(cells), dtype=float)
+
+    for icell, cell in enumerate(cells):
+        vertices = nodes[cell]
+        if _polygon_signed_area(vertices) <= 0.0:
+            cell = cell[::-1].copy()
+            cells[icell] = cell
+            vertices = nodes[cell]
+
+        centroid, area = _polygon_centroid(vertices)
+        centroids[icell] = centroid
+        areas[icell] = area
+        pairwise = vertices[:, None, :] - vertices[None, :, :]
+        diameters[icell] = float(np.sqrt(np.max(np.sum(pairwise * pairwise, axis=-1))))
+
+        local_edge_ids = []
+        local_signs = []
+        nv = len(cell)
+        for ilocal in range(nv):
+            a = int(cell[ilocal])
+            b = int(cell[(ilocal + 1) % nv])
+            key = (min(a, b), max(a, b))
+            if key not in edge_lookup:
+                edge_lookup[key] = len(edges)
+                edges.append(np.array(key, dtype=np.int64))
+                edge_counts.append(0)
+            edge_id = edge_lookup[key]
+            edge_counts[edge_id] += 1
+            local_edge_ids.append(edge_id)
+
+            za = nodes[a]
+            zb = nodes[b]
+            local_edge = zb - za
+            local_normal_scaled = np.array([local_edge[1], -local_edge[0]], dtype=float)
+
+            g0, g1 = edges[edge_id]
+            global_edge = nodes[g1] - nodes[g0]
+            global_normal_scaled = np.array([global_edge[1], -global_edge[0]], dtype=float)
+            dot_value = float(np.dot(local_normal_scaled, global_normal_scaled))
+            if abs(dot_value) <= 1e-30:
+                raise RuntimeError("Failed to determine a cell-edge orientation sign.")
+            local_signs.append(1.0 if dot_value > 0.0 else -1.0)
+
+        cell_to_edges.append(np.asarray(local_edge_ids, dtype=np.int64))
+        cell_edge_sign0.append(np.asarray(local_signs, dtype=float))
+
+    edges = np.asarray(edges, dtype=np.int64)
+    edge_counts = np.asarray(edge_counts, dtype=np.int64)
+    boundary_edges = np.flatnonzero(edge_counts == 1).astype(np.int64)
+
+    return MVEMPolygonMeshData(
+        nodes=nodes,
+        cells=cells,
+        edges=edges,
+        cell_to_edges=cell_to_edges,
+        cell_edge_sign0=cell_edge_sign0,
+        boundary_edges=boundary_edges,
+        centroids=centroids,
+        areas=areas,
+        diameters=diameters,
+        node_shape=(N, N),
+    )
+
+
+def gauss_legendre_rule(order: int) -> Tuple[np.ndarray, np.ndarray]:
+    """Gauss-Legendre nodes and weights on [-1, 1]."""
+    order = max(1, int(order))
+    nodes, weights = np.polynomial.legendre.leggauss(order)
+    return nodes.astype(float), weights.astype(float)
+
+
+def integrate_edge_gauss(
+    func: Callable[[np.ndarray, np.ndarray], np.ndarray],
+    z0: np.ndarray,
+    z1: np.ndarray,
+    order: int,
+):
+    """
+    Integrate a scalar/vector/matrix-valued function along one edge.
+
+    ``func(points, t)`` receives physical points and the reference coordinate
+    t in [-1, 1].  The returned first dimension must match the number of Gauss
+    points.  The Jacobian ``ds = |e|/2 dt`` is included here.
+    """
+    t, w = gauss_legendre_rule(order)
+    points = 0.5 * ((1.0 - t)[:, None] * z0 + (1.0 + t)[:, None] * z1)
+    edge_length = float(np.linalg.norm(z1 - z0))
+    values = np.asarray(func(points, t), dtype=float)
+    if values.ndim == 0:
+        values = np.full(t.shape[0], float(values), dtype=float)
+    if values.shape[0] != t.shape[0]:
+        raise ValueError("Edge integrand must return one value per Gauss point.")
+    weights = 0.5 * edge_length * w
+    return np.tensordot(weights, values, axes=(0, 0))
+
+
+def integrate_triangle_gauss(
+    func: Callable[[np.ndarray], np.ndarray],
+    triangle: np.ndarray,
+    order: int,
+):
+    """
+    Integrate over a triangle by a tensor Gauss rule and a Duffy transform.
+
+    The mapping from (u,v) in [0,1]^2 is
+        x = a + u(b-a) + (1-u)v(c-a),
+    whose Jacobian is |det(b-a,c-a)|(1-u).
+    """
+    xi, wi = gauss_legendre_rule(order)
+    uv = 0.5 * (xi + 1.0)
+    w01 = 0.5 * wi
+
+    a, b, c = np.asarray(triangle, dtype=float)
+    det_j = abs(float(np.linalg.det(np.column_stack([b - a, c - a]))))
+
+    points = []
+    weights = []
+    for iu, u in enumerate(uv):
+        for iv, v in enumerate(uv):
+            points.append(a + u * (b - a) + (1.0 - u) * v * (c - a))
+            weights.append(w01[iu] * w01[iv] * det_j * (1.0 - u))
+
+    points = np.asarray(points, dtype=float)
+    weights = np.asarray(weights, dtype=float)
+    values = np.asarray(func(points), dtype=float)
+    if values.ndim == 0:
+        values = np.full(points.shape[0], float(values), dtype=float)
+    if values.shape[0] != points.shape[0]:
+        raise ValueError("Triangle integrand must return one value per Gauss point.")
+    return np.tensordot(weights, values, axes=(0, 0))
+
+
+def integrate_polygon_gauss(
+    func: Callable[[np.ndarray], np.ndarray],
+    vertices: np.ndarray,
+    center: np.ndarray,
+    order: int,
+):
+    """Integrate over a star-shaped polygon using centroid-fan triangles."""
+    total = None
+    nv = len(vertices)
+    for i in range(nv):
+        triangle = np.vstack([center, vertices[i], vertices[(i + 1) % nv]])
+        value = integrate_triangle_gauss(func, triangle, order)
+        total = np.array(value, dtype=float, copy=True) if total is None else total + value
+    return total
+
+
+def scaled_monomials(points: np.ndarray, center: np.ndarray, hK: float) -> np.ndarray:
+    """Return [xi, eta, xi^2, xi*eta, eta^2] at points."""
+    pts = np.asarray(points, dtype=float).reshape(-1, 2)
+    xi = (pts[:, 0] - center[0]) / hK
+    eta = (pts[:, 1] - center[1]) / hK
+    return np.column_stack([xi, eta, xi * xi, xi * eta, eta * eta])
+
+
+def scaled_gradient_basis(points: np.ndarray, center: np.ndarray, hK: float) -> np.ndarray:
+    """
+    Gradients of hK*[xi,eta,xi^2,xi*eta,eta^2].
+
+    Returns an array of shape (nq, 2, 5).
+    """
+    pts = np.asarray(points, dtype=float).reshape(-1, 2)
+    xi = (pts[:, 0] - center[0]) / hK
+    eta = (pts[:, 1] - center[1]) / hK
+    result = np.zeros((pts.shape[0], 2, 5), dtype=float)
+    result[:, 0, 0] = 1.0
+    result[:, 1, 1] = 1.0
+    result[:, 0, 2] = 2.0 * xi
+    result[:, 0, 3] = eta
+    result[:, 1, 3] = xi
+    result[:, 1, 4] = 2.0 * eta
+    return result
+
+
+def projected_basis(
+    points: np.ndarray,
+    center: np.ndarray,
+    hK: float,
+    permeability: np.ndarray,
+) -> np.ndarray:
+    """Return K grad(hK*m) with shape (nq, 2, 5)."""
+    gradients = scaled_gradient_basis(points, center, hK)
+    return np.einsum("ab,qbc->qac", np.asarray(permeability, dtype=float), gradients)
+
+
+@dataclass
+class LocalMVEMReferenceData:
+    D: np.ndarray
+    Bs: np.ndarray
+    G: np.ndarray
+    Pi_star: np.ndarray
+    Pi_dof: np.ndarray
+    A: np.ndarray
+    B: np.ndarray
+    signs: np.ndarray
+    global_velocity_dofs: np.ndarray
+
+
+def build_local_mvem_reference(
+    vertices: np.ndarray,
+    center: np.ndarray,
+    area: float,
+    hK: float,
+    global_edge_ids: np.ndarray,
+    first_moment_signs: np.ndarray,
+    num_edges: int,
+    cell_id: int,
+    quad_order: int,
+) -> LocalMVEMReferenceData:
+    """
+    Build one k=1 mixed-VEM element for the reference permeability K=I.
+
+    In this example the physical permeability is lambda_K I.  For a scalar
+    isotropic coefficient, the exact local matrix is A_K(lambda)=A_K(I)/lambda,
+    while the projected physical velocity reconstruction is unchanged.  This
+    permits all geometry/projection quantities to be precomputed once.
+    """
+    vertices = np.asarray(vertices, dtype=float)
+    nv = len(vertices)
+    ndof = 2 * nv + 1
+    identity_K = np.eye(2, dtype=float)
+
+    D = np.zeros((ndof, 5), dtype=float)
+    I2 = np.zeros((5, ndof), dtype=float)
+
+    for i in range(nv):
+        z0 = vertices[i]
+        z1 = vertices[(i + 1) % nv]
+        edge = z1 - z0
+        edge_length = float(np.linalg.norm(edge))
+        if edge_length <= 0.0:
+            raise ValueError("mVEM encountered a zero-length edge.")
+        tangent = edge / edge_length
+        normal = np.array([tangent[1], -tangent[0]], dtype=float)
+
+        def q_basis(points, t):
+            return projected_basis(points, center, hK, identity_K)
+
+        D[i, :] = integrate_edge_gauss(
+            lambda points, t: np.einsum("qaf,a->qf", q_basis(points, t), normal),
+            z0,
+            z1,
+            quad_order,
+        )
+        D[nv + i, :] = integrate_edge_gauss(
+            lambda points, t: np.einsum("qaf,a->qf", q_basis(points, t), normal)
+            * (0.5 * t)[:, None],
+            z0,
+            z1,
+            quad_order,
+        )
+        D[-1, :] += integrate_edge_gauss(
+            lambda points, t: np.einsum("qaf,a->qf", q_basis(points, t), tangent),
+            z0,
+            z1,
+            quad_order,
+        )
+
+        def boundary_projection_integrand(points, t):
+            mvals = scaled_monomials(points, center, hK)
+            traces = np.zeros((points.shape[0], ndof), dtype=float)
+            traces[:, i] = 1.0 / edge_length
+            traces[:, nv + i] = 6.0 * t / edge_length
+            return mvals[:, :, None] * traces[:, None, :]
+
+        I2 += integrate_edge_gauss(
+            boundary_projection_integrand,
+            z0,
+            z1,
+            quad_order,
+        )
+
+    integrated_m = integrate_polygon_gauss(
+        lambda points: scaled_monomials(points, center, hK),
+        vertices,
+        center,
+        quad_order,
+    )
+    divergence_coeff = np.zeros(ndof, dtype=float)
+    divergence_coeff[:nv] = 1.0 / area
+    I1 = np.outer(integrated_m, divergence_coeff)
+
+    Bs = hK * (-I1 + I2)
+    G = Bs @ D
+    asym_G = np.linalg.norm(G - G.T, ord=np.inf)
+    scale_G = max(1.0, np.linalg.norm(G, ord=np.inf))
+    if asym_G > 5e-11 * scale_G:
+        raise RuntimeError(f"Local mVEM G matrix lost symmetry: {asym_G:.3e}.")
+    G = 0.5 * (G + G.T)
+
+    Pi_star = np.linalg.solve(G, Bs)
+    Pi_dof = D @ Pi_star
+    kernel = np.eye(ndof) - Pi_dof
+    alpha = np.linalg.norm(np.eye(2), ord="fro")
+    A = Pi_star.T @ G @ Pi_star + alpha * (kernel.T @ kernel)
+    A = 0.5 * (A + A.T)
+
+    B = np.zeros(ndof, dtype=float)
+    B[:nv] = 1.0
+
+    signs = np.concatenate(
+        [np.asarray(first_moment_signs, dtype=float), np.ones(nv + 1, dtype=float)]
+    )
+    global_velocity_dofs = np.concatenate(
+        [
+            np.asarray(global_edge_ids, dtype=np.int64),
+            num_edges + np.asarray(global_edge_ids, dtype=np.int64),
+            np.array([2 * num_edges + cell_id], dtype=np.int64),
+        ]
+    )
+
+    reproduction_error = np.linalg.norm(Pi_star @ D - np.eye(5), ord=np.inf)
+    idempotence_error = np.linalg.norm(Pi_dof @ Pi_dof - Pi_dof, ord=np.inf)
+    if reproduction_error > 5e-10 or idempotence_error > 5e-10:
+        raise RuntimeError(
+            "Local mVEM projection test failed: "
+            f"reproduction={reproduction_error:.3e}, idempotence={idempotence_error:.3e}."
+        )
+    if np.min(np.linalg.eigvalsh(A)) < -1e-10:
+        raise RuntimeError("Local mVEM velocity matrix is not positive semidefinite.")
+
+    return LocalMVEMReferenceData(
+        D=D,
+        Bs=Bs,
+        G=G,
+        Pi_star=Pi_star,
+        Pi_dof=Pi_dof,
+        A=A,
+        B=B,
+        signs=signs,
+        global_velocity_dofs=global_velocity_dofs,
+    )
+
+
+class DarcyNeumannVEMSolver:
+    """
+    Lowest-order H(div)-conforming mixed virtual element solver for
+
+        lambda(c)^(-1) u + grad(p) = 0,
+        div(u) = q_I - q_P,
+        u dot n = 0,
+        integral p dx = 0.
+
+    The velocity has two normal-flux moments on every edge plus one cell
+    rotation moment.  Pressure is P0 on every cell.  The algebraic pressure
+    variable is p_tilde=-p, exactly as required by the supplied mVEM
+    specification.
+    """
+
+    def __init__(self, cfg: Config):
+        self.cfg = cfg
+        if cfg.vem_order != 1:
+            raise NotImplementedError("The supplied mixed-VEM specification is for k=1 only.")
+
+        self.mesh_data = build_structured_mvem_mesh(cfg.L, cfg.N)
+        self.points = self.mesh_data.nodes
+        self.cell_bc = self.mesh_data.centroids
+        self.num_cells = len(self.mesh_data.cells)
+        self.num_edges = len(self.mesh_data.edges)
+        self.num_velocity_dofs = 2 * self.num_edges + self.num_cells
+        self.num_pressure_dofs = self.num_cells
+        self.local_data = []
+
+        rows_A = []
+        cols_A = []
+        vals_A_unit = []
+        cell_ids_A = []
+        rows_B = []
+        cols_B = []
+        vals_B = []
+
+        rhs_p = np.zeros(self.num_cells, dtype=float)
+
+        print("Assembling k=1 mixed-VEM geometry, projections, and Gauss source moments...")
+        local_geometry_cache = {}
+        for icell, cell in enumerate(self.mesh_data.cells):
+            vertices = self.mesh_data.nodes[cell]
+            center = self.mesh_data.centroids[icell]
+            relative_vertices = np.round(vertices - center, decimals=14)
+            geometry_key = (
+                tuple(relative_vertices.ravel()),
+                round(float(self.mesh_data.areas[icell]), 14),
+                round(float(self.mesh_data.diameters[icell]), 14),
+                tuple(self.mesh_data.cell_edge_sign0[icell]),
+            )
+
+            if geometry_key not in local_geometry_cache:
+                template = build_local_mvem_reference(
+                    vertices=vertices,
+                    center=center,
+                    area=self.mesh_data.areas[icell],
+                    hK=self.mesh_data.diameters[icell],
+                    global_edge_ids=self.mesh_data.cell_to_edges[icell],
+                    first_moment_signs=self.mesh_data.cell_edge_sign0[icell],
+                    num_edges=self.num_edges,
+                    cell_id=icell,
+                    quad_order=cfg.vem_quad_order,
+                )
+                local_geometry_cache[geometry_key] = template
+                local = template
+            else:
+                template = local_geometry_cache[geometry_key]
+                edge_ids = self.mesh_data.cell_to_edges[icell]
+                nv = len(edge_ids)
+                signs = np.concatenate(
+                    [self.mesh_data.cell_edge_sign0[icell], np.ones(nv + 1, dtype=float)]
+                )
+                global_velocity_dofs = np.concatenate(
+                    [
+                        edge_ids,
+                        self.num_edges + edge_ids,
+                        np.array([2 * self.num_edges + icell], dtype=np.int64),
+                    ]
+                )
+                local = LocalMVEMReferenceData(
+                    D=template.D,
+                    Bs=template.Bs,
+                    G=template.G,
+                    Pi_star=template.Pi_star,
+                    Pi_dof=template.Pi_dof,
+                    A=template.A,
+                    B=template.B,
+                    signs=signs,
+                    global_velocity_dofs=global_velocity_dofs,
+                )
+            self.local_data.append(local)
+
+            global_u = local.global_velocity_dofs
+            ndof = global_u.size
+            A_signed_unit = local.signs[:, None] * local.A * local.signs[None, :]
+            B_signed = local.signs * local.B
+
+            rows_A.extend(np.repeat(global_u, ndof))
+            cols_A.extend(np.tile(global_u, ndof))
+            vals_A_unit.extend(A_signed_unit.ravel(order="C"))
+            cell_ids_A.extend(np.full(ndof * ndof, icell, dtype=np.int64))
+
+            rows_B.extend(global_u)
+            cols_B.extend(np.full(ndof, icell, dtype=np.int64))
+            vals_B.extend(B_signed)
+
+            rhs_p[icell] = float(
+                integrate_polygon_gauss(
+                    q_total_np,
+                    vertices,
+                    self.mesh_data.centroids[icell],
+                    cfg.vem_quad_order,
+                )
+            )
+
+        self._A_rows = np.asarray(rows_A, dtype=np.int64)
+        self._A_cols = np.asarray(cols_A, dtype=np.int64)
+        self._A_vals_unit = np.asarray(vals_A_unit, dtype=float)
+        self._A_cell_ids = np.asarray(cell_ids_A, dtype=np.int64)
+        self.B = coo_matrix(
+            (np.asarray(vals_B, dtype=float), (np.asarray(rows_B), np.asarray(cols_B))),
+            shape=(self.num_velocity_dofs, self.num_pressure_dofs),
+        ).tocsr()
+        self.rhs_u = np.zeros(self.num_velocity_dofs, dtype=float)  # momentum source g_f=0
+        self.rhs_p = rhs_p
+        self.area_vector = self.mesh_data.areas.copy()
+
+        self.boundary_dofs, self.boundary_values = self._boundary_flux_dofs(
+            lambda points: np.zeros((points.shape[0], 2), dtype=float),
+            cfg.vem_quad_order,
+        )
+        total_unknowns = self.num_velocity_dofs + self.num_pressure_dofs + 1
+        all_indices = np.arange(total_unknowns, dtype=np.int64)
+        is_free = np.ones(total_unknowns, dtype=bool)
+        is_free[self.boundary_dofs] = False
+        self.free_dofs = all_indices[is_free]
+
+        source_balance = float(np.sum(self.rhs_p))
+        print(
+            "mVEM sizes: "
+            f"cells={self.num_cells}, edges={self.num_edges}, "
+            f"velocity dofs={self.num_velocity_dofs}, pressure dofs={self.num_pressure_dofs}"
+        )
+        print(f"Gauss-integrated source compatibility residual: {source_balance:.3e}")
+
+    def _boundary_flux_dofs(
+        self,
+        velocity_fun: Callable[[np.ndarray], np.ndarray],
+        order: int,
+    ) -> Tuple[np.ndarray, np.ndarray]:
+        """Compute both global boundary flux moments by Gauss-Legendre rules."""
+        known = []
+        values = []
+        for edge_id in self.mesh_data.boundary_edges:
+            n0, n1 = self.mesh_data.edges[edge_id]
+            z0 = self.mesh_data.nodes[n0]
+            z1 = self.mesh_data.nodes[n1]
+            edge = z1 - z0
+            edge_length = float(np.linalg.norm(edge))
+            tangent = edge / edge_length
+            normal = np.array([tangent[1], -tangent[0]], dtype=float)
+
+            dof0 = integrate_edge_gauss(
+                lambda points, t: np.einsum("qa,a->q", velocity_fun(points), normal),
+                z0,
+                z1,
+                order,
+            )
+            dof1 = integrate_edge_gauss(
+                lambda points, t: np.einsum("qa,a->q", velocity_fun(points), normal)
+                * (0.5 * t),
+                z0,
+                z1,
+                order,
+            )
+            known.extend([int(edge_id), int(self.num_edges + edge_id)])
+            values.extend([float(dof0), float(dof1)])
+
+        return np.asarray(known, dtype=np.int64), np.asarray(values, dtype=float)
+
+    def _assemble_velocity_matrix(self, lambda_cell: np.ndarray) -> csr_matrix:
+        lambda_cell = np.asarray(lambda_cell, dtype=float).reshape(self.num_cells)
+        if np.any(lambda_cell <= 0.0) or not np.all(np.isfinite(lambda_cell)):
+            raise ValueError("Darcy mobility must be finite and strictly positive in every cell.")
+
+        # For K_K=lambda_K I, the supplied mVEM formulas give A_K=A_K(I)/lambda_K.
+        values = self._A_vals_unit / lambda_cell[self._A_cell_ids]
+        return coo_matrix(
+            (values, (self._A_rows, self._A_cols)),
+            shape=(self.num_velocity_dofs, self.num_velocity_dofs),
+        ).tocsr()
+
+    def _recover_plot_grids(
+        self,
+        velocity_dofs: np.ndarray,
+        pressure_cell: np.ndarray,
+    ) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """
+        Recover nodal plotting/tracing grids from computable mVEM projections.
+
+        Pressure is P0, so nodal pressure is the average of adjacent cell
+        constants.  Velocity is evaluated from Pi_K u_h at cell vertices and
+        averaged at shared nodes.  This is only a postprocessing grid; the mixed
+        solve itself uses the H(div) degrees of freedom.
+        """
+        num_nodes = self.mesh_data.nodes.shape[0]
+        p_sum = np.zeros(num_nodes, dtype=float)
+        p_count = np.zeros(num_nodes, dtype=float)
+        u_sum = np.zeros((num_nodes, 2), dtype=float)
+        u_count = np.zeros(num_nodes, dtype=float)
+
+        for icell, cell in enumerate(self.mesh_data.cells):
+            local = self.local_data[icell]
+            local_global = velocity_dofs[local.global_velocity_dofs]
+            local_oriented = local.signs * local_global
+            coeff = local.Pi_star @ local_oriented
+            vertices = self.mesh_data.nodes[cell]
+            basis = scaled_gradient_basis(
+                vertices,
+                self.mesh_data.centroids[icell],
+                self.mesh_data.diameters[icell],
+            )
+            u_values = np.einsum("qaf,f->qa", basis, coeff)
+
+            p_sum[cell] += pressure_cell[icell]
+            p_count[cell] += 1.0
+            u_sum[cell] += u_values
+            u_count[cell] += 1.0
+
+        p_nodes = p_sum / np.maximum(p_count, 1.0)
+        u_nodes = u_sum / np.maximum(u_count[:, None], 1.0)
+        N0, N1 = self.mesh_data.node_shape
+        p_grid = p_nodes.reshape(N0, N1)
+        u_grid = u_nodes[:, 0].reshape(N0, N1)
+        v_grid = u_nodes[:, 1].reshape(N0, N1)
+
+        # Enforce the prescribed zero normal trace exactly on the grid used by DCM.
+        u_grid[0, :] = 0.0
+        u_grid[-1, :] = 0.0
+        v_grid[:, 0] = 0.0
+        v_grid[:, -1] = 0.0
+        return p_grid, u_grid, v_grid
+
+    def solve(self, c_grid: np.ndarray):
+        c_cell = sample_grid_bilinear(c_grid, self.cell_bc, self.cfg.L)
+        c_cell = np.clip(c_cell, 0.0, 1.0)
+        lambda_cell = mobility_np(c_cell)
+
+        A = self._assemble_velocity_matrix(lambda_cell)
+        zero_pp = csr_matrix((self.num_pressure_dofs, self.num_pressure_dofs))
+        area_col = csr_matrix(self.area_vector.reshape(-1, 1))
+        zero_scalar = csr_matrix((1, 1))
+        system = bmat(
+            [
+                [A, self.B, None],
+                [self.B.T, zero_pp, area_col],
+                [None, area_col.T, zero_scalar],
+            ],
+            format="csr",
+        )
+        rhs = np.concatenate([self.rhs_u, self.rhs_p, np.zeros(1, dtype=float)])
+
+        solution = np.zeros(system.shape[0], dtype=float)
+        solution[self.boundary_dofs] = self.boundary_values
+        rhs_modified = rhs - system @ solution
+        free_solution = spsolve(system[self.free_dofs][:, self.free_dofs], rhs_modified[self.free_dofs])
+        if not np.all(np.isfinite(free_solution)):
+            raise RuntimeError("The mixed-VEM Darcy saddle-point solve returned non-finite values.")
+        solution[self.free_dofs] = free_solution
+
+        velocity_dofs = solution[: self.num_velocity_dofs]
+        p_tilde = solution[
+            self.num_velocity_dofs : self.num_velocity_dofs + self.num_pressure_dofs
+        ]
+        pressure_cell = -p_tilde
+
+        p_grid, u_grid, v_grid = self._recover_plot_grids(velocity_dofs, pressure_cell)
+        x = np.linspace(0.0, self.cfg.L, self.cfg.N)
+        y = np.linspace(0.0, self.cfg.L, self.cfg.N)
+        X, Y = np.meshgrid(x, y, indexing="ij")
+        speed_grid = np.sqrt(u_grid ** 2 + v_grid ** 2)
+
+        pressure_mean_residual = float(self.area_vector @ pressure_cell)
+        compatibility_multiplier = float(solution[-1])
+        physical_mass_residual = self.B.T @ velocity_dofs - self.rhs_p
+        augmented_mass_residual = (
+            physical_mass_residual + self.area_vector * compatibility_multiplier
+        )
+
+        return {
+            "p_grid": p_grid,
+            "u_grid": u_grid,
+            "v_grid": v_grid,
+            "speed_grid": speed_grid,
+            "X": X,
+            "Y": Y,
+            "x": x,
+            "y": y,
+            "pressure_cell": pressure_cell,
+            "velocity_dofs": velocity_dofs,
+            "pressure_mean_residual": pressure_mean_residual,
+            "mass_residual_norm": float(np.linalg.norm(augmented_mass_residual)),
+            "physical_mass_residual_norm": float(np.linalg.norm(physical_mass_residual)),
+            "compatibility_multiplier": compatibility_multiplier,
+        }
+
+
+class VEMCharacteristicDiffusionSolver:
+    """
+    Time-difference + VEM solver for the characteristic-transformed equation:
+
+        phi (c^{n+1} - c_char^n) / dt
+        - div(d_m grad c^{n+1}) = f^{n+1}.
+
+    The characteristic velocity for
+
+        phi c_t + u · grad c
+
+    is u / phi. The departure points are computed by RK4.
+
+    Weak form after VEM discretization:
+
+        (phi M + dt K) C^{n+1} = phi M C_char + dt F^{n+1}.
+
+    The no-flux concentration boundary condition is natural, so no Dirichlet
+    modification is applied in this miscible displacement example.
+    """
+
+    def __init__(
+        self,
+        space,
+        dt: float,
+        L: float,
+        porosity: float,
+        u_grid: np.ndarray,
+        v_grid: np.ndarray,
+        diffusion_func: Callable[[np.ndarray, np.ndarray, np.ndarray], np.ndarray],
+        mass_stab_scale: float = 1.0,
+        source_quad_order: int = 4,
+    ):
+        self.space = space
+        self.mesh = space.mesh
+        self.dt = dt
+        self.L = L
+        self.porosity = porosity
+        self.u_grid = u_grid
+        self.v_grid = v_grid
+        self.diffusion_func = diffusion_func
+        self.source_quad_order = source_quad_order
+
+        self.points = dof_points(space)
+
+        cell_bc = get_cell_barycenters(self.mesh)
+        u_cell = sample_grid_bilinear(u_grid, cell_bc, L)
+        v_cell = sample_grid_bilinear(v_grid, cell_bc, L)
+        cell_diffusion = diffusion_func(cell_bc, u_cell, v_cell)
+
+        print("Assembling VEM mass matrix for concentration...")
+        self.M = assemble_vem_mass_matrix(space, mass_stab_scale=mass_stab_scale)
+
+        print("Assembling VEM diffusion matrix for concentration...")
+        self.K = assemble_vem_diffusion_matrix(space, cell_diffusion=cell_diffusion)
+
+        self.A_base = porosity * self.M + dt * self.K
+
+    def update_velocity(self, u_grid: np.ndarray, v_grid: np.ndarray):
+        self.u_grid = u_grid
+        self.v_grid = v_grid
+
+    def trace_departure_points(self, arrival_points: np.ndarray) -> np.ndarray:
+        """
+        Trace arbitrary arrival points backward with fourth-order Runge-Kutta.
+
+        This is the traditional characteristic-line step:
+
+            dX / dτ = -u(X) / phi,    X(0) = x^{n+1},    τ in [0, dt].
+
+        No neural approximation is used. The Darcy velocity is sampled by
+        bilinear interpolation at every Runge-Kutta stage. The input may have
+        shape (..., 2); the returned array has the same shape.
+        """
+        points = np.asarray(arrival_points, dtype=np.float64)
+        original_shape = points.shape
+        if original_shape[-1] != 2:
+            raise ValueError("arrival_points must have shape (..., 2).")
+
+        x0 = points.reshape(-1, 2).copy()
+        dt = self.dt
+
+        def transport_velocity_at(flat_points):
+            pts = np.asarray(flat_points, dtype=np.float64).reshape(-1, 2)
+            u = sample_grid_bilinear(self.u_grid, pts, self.L) / self.porosity
+            v = sample_grid_bilinear(self.v_grid, pts, self.L) / self.porosity
+            return np.stack([u, v], axis=1)
+
+        k1 = transport_velocity_at(x0)
+        k2 = transport_velocity_at(x0 - 0.5 * dt * k1)
+        k3 = transport_velocity_at(x0 - 0.5 * dt * k2)
+        k4 = transport_velocity_at(x0 - dt * k3)
+
+        dep = x0 - (dt / 6.0) * (k1 + 2.0 * k2 + 2.0 * k3 + k4)
+        dep[:, 0] = np.clip(dep[:, 0], 0.0, self.L)
+        dep[:, 1] = np.clip(dep[:, 1], 0.0, self.L)
+        return dep.reshape(original_shape)
+
+    def departure_points(self):
+        """Backward characteristic feet corresponding to the VEM dof points."""
+        return self.trace_departure_points(self.points)
+
+    def step(
+        self,
+        c_char_dof: np.ndarray,
+        source_fun: Callable[[np.ndarray], np.ndarray],
+    ) -> np.ndarray:
+        F = assemble_vem_source_vector(self.space, source_fun, q=self.source_quad_order)
+        rhs = self.porosity * (self.M @ c_char_dof.reshape(-1)) + self.dt * F
+        return spsolve(self.A_base, rhs)
+
+
+# ============================================================
+# 6. Traditional characteristic interpolation and data output
+# ============================================================
+def evaluate_cm_advected_field(
+    previous_grid: np.ndarray,
+    arrival_points: np.ndarray,
+    characteristic_solver: VEMCharacteristicDiffusionSolver,
+) -> np.ndarray:
+    """
+    Evaluate c^n at the backward characteristic feet of arbitrary points.
+
+    For the structured quadrilateral grid used by this benchmark, the previous
+    p=1 VEM nodal solution is interpolated by standard bilinear interpolation.
+    This replaces the neural field fitting/evaluation used by DCM.
+    """
+    points = np.asarray(arrival_points, dtype=np.float64)
+    value_shape = points.shape[:-1]
+    departure = characteristic_solver.trace_departure_points(points)
+    values = sample_grid_bilinear(
+        previous_grid, departure.reshape(-1, 2), characteristic_solver.L
+    )
+    return values.reshape(value_shape)
+
+
+def save_concentration_archive(
+    cfg: Config,
+    x: np.ndarray,
+    y: np.ndarray,
+    saved_steps: list,
+    saved_times: list,
+    concentration_history: list,
+) -> str:
+    """Save CM concentration predictions in a comparison-friendly NPZ file."""
+    if not concentration_history:
+        raise ValueError("No concentration data are available for saving.")
+
+    os.makedirs(cfg.output_dir, exist_ok=True)
+    output_path = os.path.join(cfg.output_dir, cfg.concentration_filename)
+    # Use float64 to preserve the VEM solution for cross-method comparison.
+    concentration = np.stack(concentration_history, axis=0).astype(np.float64)
+
+    np.savez_compressed(
+        output_path,
+        archive_version=np.asarray(2, dtype=np.int64),
+        method=np.asarray("mVEM+CM+VEM"),
+        quantity=np.asarray("VEM nodal concentration prediction"),
+        array_layout=np.asarray("concentration[time_index, x_index, y_index]"),
+        coordinate_indexing=np.asarray("ij"),
+        concentration=concentration,
+        times=np.asarray(saved_times, dtype=np.float64),
+        steps=np.asarray(saved_steps, dtype=np.int64),
+        x=np.asarray(x, dtype=np.float64),
+        y=np.asarray(y, dtype=np.float64),
+        N=np.asarray(cfg.N, dtype=np.int64),
+        L=np.asarray(cfg.L, dtype=np.float64),
+        dt=np.asarray(cfg.dt, dtype=np.float64),
+        T_end=np.asarray(cfg.T_end, dtype=np.float64),
+        phi=np.asarray(cfg.phi, dtype=np.float64),
+        kappa=np.asarray(cfg.kappa, dtype=np.float64),
+        d_m=np.asarray(cfg.d_m, dtype=np.float64),
+        mu0=np.asarray(cfg.mu0, dtype=np.float64),
+        mu1=np.asarray(cfg.mu1, dtype=np.float64),
+        sigma=np.asarray(cfg.sigma, dtype=np.float64),
+        Q=np.asarray(cfg.Q, dtype=np.float64),
+        inj_xy=np.asarray([cfg.inj_x, cfg.inj_y], dtype=np.float64),
+        prod_xy=np.asarray([cfg.prod_x, cfg.prod_y], dtype=np.float64),
+        c_inj=np.asarray(cfg.c_inj, dtype=np.float64),
+        data_save_every=np.asarray(cfg.data_save_every, dtype=np.int64),
+        vem_order=np.asarray(cfg.vem_order, dtype=np.int64),
+        vem_quad_order=np.asarray(cfg.vem_quad_order, dtype=np.int64),
+        mass_stab_scale=np.asarray(cfg.mass_stab_scale, dtype=np.float64),
+        seed=np.asarray(cfg.seed, dtype=np.int64),
+    )
+    return os.path.abspath(output_path)
+
+
+# ============================================================
+# 7. Visualization
+# ============================================================
+if CFG.make_interactive_plots:
+    plt.ion()
+
+
+def save_snapshot(
+    step,
+    current_time,
+    p_grid,
+    u_grid,
+    v_grid,
+    c_grid,
+    X,
+    Y,
+    x,
+):
+    mid_j = N // 2
+
+    fig, axes = plt.subplots(2, 3, figsize=(18, 10))
+
+    im0 = axes[0, 0].pcolormesh(X, Y, p_grid, shading="auto", cmap="coolwarm")
+    axes[0, 0].set_title(f"Pressure p_h, t={current_time:.3f}")
+    axes[0, 0].plot(CFG.inj_x, CFG.inj_y, "ko", markersize=5, label="Injector")
+    axes[0, 0].plot(CFG.prod_x, CFG.prod_y, "ks", markersize=5, label="Producer")
+    axes[0, 0].legend(loc="best")
+    fig.colorbar(im0, ax=axes[0, 0])
+
+    axes[0, 1].contour(X, Y, p_grid, levels=20)
+    axes[0, 1].set_title("Pressure contours")
+    axes[0, 1].set_aspect("equal")
+
+    skip = max(1, N // 24)
+    axes[0, 2].quiver(
+        X[::skip, ::skip],
+        Y[::skip, ::skip],
+        u_grid[::skip, ::skip],
+        v_grid[::skip, ::skip],
+    )
+    axes[0, 2].set_title("Darcy velocity field u_h")
+    axes[0, 2].set_aspect("equal")
+
+    im1 = axes[1, 0].pcolormesh(
+        X,
+        Y,
+        np.sqrt(u_grid ** 2 + v_grid ** 2),
+        shading="auto",
+        cmap="viridis",
+    )
+    axes[1, 0].set_title("Velocity magnitude |u_h|")
+    fig.colorbar(im1, ax=axes[1, 0])
+
+    im2 = axes[1, 1].pcolormesh(
+        X,
+        Y,
+        c_grid,
+        shading="auto",
+        cmap="viridis",
+        vmin=0.0,
+        vmax=1.0,
+    )
+    axes[1, 1].plot(CFG.inj_x, CFG.inj_y, "ko", markersize=5)
+    axes[1, 1].plot(CFG.prod_x, CFG.prod_y, "ks", markersize=5)
+    axes[1, 1].set_title(f"Concentration c_h, t={current_time:.3f}")
+    fig.colorbar(im2, ax=axes[1, 1])
+
+    axes[1, 2].plot(x, c_grid[:, mid_j], label="Predicted concentration")
+    axes[1, 2].set_ylim(-0.05, 1.05)
+    axes[1, 2].set_title("Concentration centerline y = L/2")
+    axes[1, 2].legend()
+    axes[1, 2].grid(True, alpha=0.3)
+
+    for axx in axes.ravel():
+        axx.set_xlabel("x")
+        axx.set_ylabel("y")
+
+    plt.tight_layout()
+
+    # 实时可视化：每次调用 save_snapshot 时立即显示当前时间层结果
+    if CFG.make_interactive_plots:
+        fig.canvas.draw_idle()
+        plt.show(block=False)
+        plt.pause(0.05)
+    else:
+        plt.close(fig)
+
+
+# ============================================================
+# 8. Main program
+# ============================================================
+def main(cfg: Config):
+    local_num_steps = int(round(cfg.T_end / cfg.dt))
+    if cfg.data_save_every < 1:
+        raise ValueError("data_save_every must be at least 1.")
+
+    print("\n[Stage 1] Building physical-domain VEM space for concentration...")
+    mesh_c = make_polygon_mesh_from_box(
+        box=[0.0, cfg.L, 0.0, cfg.L],
+        nx=cfg.N - 1,
+        ny=cfg.N - 1,
+    )
+    space_c = ConformingScalarVESpace2d(mesh_c, p=cfg.vem_order)
+    c_dof_pts = dof_points(space_c)
+
+    if cfg.vem_order != 1:
+        raise NotImplementedError(
+            "This structured-grid CM comparison script currently assumes vem_order=1."
+        )
+
+    print("\n[Stage 2] Building mVEM Darcy solver for smooth double-well flow...")
+    darcy_solver = DarcyNeumannVEMSolver(cfg)
+
+    x = np.linspace(0.0, cfg.L, cfg.N)
+    y = np.linspace(0.0, cfg.L, cfg.N)
+    X, Y = np.meshgrid(x, y, indexing="ij")
+
+    C_prev_dof = np.zeros(c_dof_pts.shape[0], dtype=np.float64)
+    C_prev_grid = grid_values_from_points(c_dof_pts, C_prev_dof, cfg.N, cfg.L)
+
+    darcy = darcy_solver.solve(C_prev_grid)
+    p_grid = darcy["p_grid"]
+    u_grid = darcy["u_grid"]
+    v_grid = darcy["v_grid"]
+    speed_grid = darcy["speed_grid"]
+
+    # D(u) = d_m I in this benchmark, unchanged from the DCM program.
+    def diffusion_func(points, u, v):
+        return cfg.d_m * np.ones(points.shape[0], dtype=float)
+
+    print("\n[Stage 3] Building VEM characteristic-diffusion solver...")
+    vem_c_solver = VEMCharacteristicDiffusionSolver(
+        space=space_c,
+        dt=cfg.dt,
+        L=cfg.L,
+        porosity=cfg.phi,
+        u_grid=u_grid,
+        v_grid=v_grid,
+        diffusion_func=diffusion_func,
+        mass_stab_scale=cfg.mass_stab_scale,
+        source_quad_order=cfg.vem_quad_order,
+    )
+
+    mass_vec_c = assemble_vem_source_vector(
+        space_c,
+        lambda points: np.ones(points.shape[:-1], dtype=float),
+        q=cfg.vem_quad_order,
+    )
+
+    print("\n[Stage 4] Initializing traditional CM concentration history...")
+    saved_steps = [0]
+    saved_times = [0.0]
+    concentration_history = [C_prev_grid.astype(np.float64).copy()]
+
+    save_snapshot(0, 0.0, p_grid, u_grid, v_grid, C_prev_grid, X, Y, x)
+
+    print(
+        "\n[Stage 5] Time stepping: mVEM Darcy update + RK4 CM tracing "
+        "+ bilinear interpolation + VEM diffusion solve..."
+    )
+    main_bar = tqdm(range(1, local_num_steps + 1), desc="Time stepping", ncols=125)
+
+    for step in main_bar:
+        current_time = step * cfg.dt
+
+        # A. Update Darcy pressure and velocity using the latest concentration.
+        darcy = darcy_solver.solve(C_prev_grid)
+        p_grid = darcy["p_grid"]
+        u_grid = darcy["u_grid"]
+        v_grid = darcy["v_grid"]
+        speed_grid = darcy["speed_grid"]
+        vem_c_solver.update_velocity(u_grid, v_grid)
+
+        # B. Traditional characteristic method:
+        #    trace each VEM dof backward and interpolate c^n directly.
+        C_old_grid = C_prev_grid
+        C_char_dof = evaluate_cm_advected_field(
+            previous_grid=C_old_grid,
+            arrival_points=c_dof_pts,
+            characteristic_solver=vem_c_solver,
+        ).reshape(-1)
+
+        # C. Keep the same source treatment as the DCM code. At every Gauss
+        #    point, evaluate the characteristic-transported previous field.
+        def source_current(points):
+            c_char_eval = evaluate_cm_advected_field(
+                previous_grid=C_old_grid,
+                arrival_points=points,
+                characteristic_solver=vem_c_solver,
+            )
+            return (cfg.c_inj - c_char_eval) * qI_np(points)
+
+        # D. Time-difference + VEM diffusion solve with natural no-flux BC.
+        C_new_dof = vem_c_solver.step(
+            c_char_dof=C_char_dof,
+            source_fun=source_current,
+        )
+        C_prev_dof = C_new_dof.reshape(-1)
+        C_prev_grid = grid_values_from_points(c_dof_pts, C_prev_dof, cfg.N, cfg.L)
+
+        if step % cfg.data_save_every == 0 or step == local_num_steps:
+            saved_steps.append(step)
+            saved_times.append(current_time)
+            concentration_history.append(C_prev_grid.astype(np.float64).copy())
+
+        if step == 1 or step % max(1, local_num_steps // 50) == 0 or step == local_num_steps:
+            mass_c = cfg.phi * float(mass_vec_c @ C_prev_dof)
+            main_bar.set_postfix(
+                t=f"{current_time:.3f}",
+                cmin=f"{C_prev_grid.min():.2e}",
+                cmax=f"{C_prev_grid.max():.2e}",
+                mass=f"{mass_c:.3e}",
+            )
+
+        if step % cfg.vis_every == 0 or step == local_num_steps:
+            save_snapshot(
+                step,
+                current_time,
+                p_grid,
+                u_grid,
+                v_grid,
+                C_prev_grid,
+                X,
+                Y,
+                x,
+            )
+
+    print("\n[Stage 6] Saving concentration prediction data...")
+    concentration_path = save_concentration_archive(
+        cfg=cfg,
+        x=x,
+        y=y,
+        saved_steps=saved_steps,
+        saved_times=saved_times,
+        concentration_history=concentration_history,
+    )
+
+    print("\n[Stage 7] Final diagnostic report for the no-exact-solution example...")
+    mass_c = cfg.phi * float(mass_vec_c @ C_prev_dof)
+    print("=" * 70)
+    print(f"Method                                       : mVEM + CM + VEM")
+    print(f"Final time                                   : {cfg.T_end:.6e}")
+    print(f"Pressure range                              : [{p_grid.min():.6e}, {p_grid.max():.6e}]")
+    print(f"Velocity magnitude range                    : [{speed_grid.min():.6e}, {speed_grid.max():.6e}]")
+    print(f"Concentration range                         : [{C_prev_grid.min():.6e}, {C_prev_grid.max():.6e}]")
+    print(f"Porosity-weighted total concentration mass  : {mass_c:.6e}")
+    print(f"Saved concentration time levels             : {len(saved_times)}")
+    print(f"Concentration archive                       : {concentration_path}")
+    print("No analytic exact solution is prescribed for this benchmark.")
+    print("=" * 70)
+
+    fig, axes = plt.subplots(1, 4, figsize=(22, 4.5))
+    im0 = axes[0].pcolormesh(X, Y, p_grid, shading="auto", cmap="coolwarm")
+    axes[0].set_title("Pressure p_h")
+    fig.colorbar(im0, ax=axes[0])
+
+    im1 = axes[1].pcolormesh(X, Y, speed_grid, shading="auto", cmap="viridis")
+    axes[1].set_title("Velocity magnitude |u_h|")
+    fig.colorbar(im1, ax=axes[1])
+
+    im2 = axes[2].pcolormesh(
+        X, Y, C_prev_grid, shading="auto", cmap="viridis", vmin=0.0, vmax=1.0
+    )
+    axes[2].plot(cfg.inj_x, cfg.inj_y, "ko", markersize=5)
+    axes[2].plot(cfg.prod_x, cfg.prod_y, "ks", markersize=5)
+    axes[2].set_title(f"Concentration c_h(T={cfg.T_end:.3f})")
+    fig.colorbar(im2, ax=axes[2])
+
+    axes[3].contour(X, Y, C_prev_grid, levels=20)
+    axes[3].set_title("Concentration contours")
+    axes[3].set_aspect("equal")
+
+    for axx in axes:
+        axx.set_xlabel("x")
+        axx.set_ylabel("y")
+    plt.tight_layout()
+    if cfg.make_interactive_plots:
+        plt.show()
+    else:
+        plt.close(fig)
+
+
+if __name__ == "__main__":
+    main(CFG)

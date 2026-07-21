@@ -594,7 +594,7 @@ class VEMCharacteristicDiffusionSolver:
         Compute characteristic departure points with fourth-order Runge-Kutta
         for the backward characteristic ODE
 
-            dX / d蟿 = -u(X) / phi,    X(0) = x^{n+1},    蟿 in [0, dt].
+            dX / dt = -u(X) / phi,    X(0) = x^{n+1},    t in [0, dt].
         """
         x0 = self.points.copy()
         dt = self.dt
