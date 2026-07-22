@@ -24,12 +24,10 @@ The concentration equation is
 
 with the manufactured source evaluated analytically.  The numerical machinery
 (mVEM Darcy solve, DCM characteristic representation, and conforming VEM
-characteristic-diffusion solve) is retained.  Exact-solution error fields and a
-standalone mVEM convergence plot are added.  The mixed projection uses the
-correct five-dimensional K grad(P2)/R space, so the expected Darcy rates are
-
-    ||u-Pi_K u_h||_0 = O(h^2),
-    ||p-p_h||_0      = O(h).
+characteristic-diffusion solve) is retained.  This concentration-only version
+does not compute error norms, convergence orders, or error plots.  The Darcy
+solve is still performed internally because its velocity is required by the
+characteristic concentration update.
 """
 
 import os
@@ -78,7 +76,6 @@ class Config:
     geometry_quad_order: int = 5
     rhs_quad_order: int = 8
     boundary_quad_order: int = 10
-    error_quad_order: int = 10
     vem_order: int = 1
     vem_quad_order: int = 8
     mass_stab_scale: float = 1.0
@@ -88,8 +85,8 @@ class Config:
 
     # Output archive
     data_save_every: int = 1
-    output_dir: str = "mvem_dcm_vem_manufactured_case_c_results"
-    concentration_filename: str = "mvem_dcm_vem_manufactured_case_c_concentration.npz"
+    output_dir: str = "mvem_dcm_vem_concentration_only_results"
+    concentration_filename: str = "mvem_dcm_vem_concentration_only.npz"
 
     # Characteristic step retained from the second program
     characteristic_scheme: str = "single_euler_clipped"
@@ -112,10 +109,6 @@ class Config:
     epochs_adv: int = 30000
     epochs_sync: int = 1000
     lr_ncm: float = 3.0e-4
-
-    # mVEM convergence verification
-    run_mvem_convergence: bool = True
-    convergence_nodes: Tuple[int, ...] = (9, 17, 33, 65)
 
     seed: int = 42
     device: str = "cuda" if torch.cuda.is_available() else "cpu"
@@ -159,7 +152,6 @@ CFG.rhs_quad_order = _env_override("VEM_DCM_RHS_Q", int, CFG.rhs_quad_order)
 CFG.boundary_quad_order = _env_override(
     "VEM_DCM_BOUNDARY_Q", int, CFG.boundary_quad_order
 )
-CFG.error_quad_order = _env_override("VEM_DCM_ERROR_Q", int, CFG.error_quad_order)
 CFG.epochs_init = _env_override("VEM_DCM_EPOCHS_INIT", int, CFG.epochs_init)
 CFG.epochs_adv = _env_override("VEM_DCM_EPOCHS_ADV", int, CFG.epochs_adv)
 CFG.epochs_sync = _env_override("VEM_DCM_EPOCHS_SYNC", int, CFG.epochs_sync)
@@ -191,14 +183,6 @@ CFG.vis_every = _env_override("VEM_DCM_VIS_EVERY", int, CFG.vis_every)
 CFG.make_interactive_plots = bool(int(os.getenv(
     "VEM_DCM_INTERACTIVE", "1" if CFG.make_interactive_plots else "0"
 )))
-CFG.run_mvem_convergence = bool(int(os.getenv(
-    "VEM_DCM_RUN_MVEM_CONVERGENCE", "1" if CFG.run_mvem_convergence else "0"
-)))
-_convergence_nodes_raw = os.getenv("VEM_DCM_CONVERGENCE_NODES")
-if _convergence_nodes_raw:
-    CFG.convergence_nodes = tuple(
-        int(value.strip()) for value in _convergence_nodes_raw.split(",") if value.strip()
-    )
 
 # ============================================================
 # 2. Reproducibility and device
@@ -1315,60 +1299,8 @@ class DarcyNeumannVEMSolver:
             "compatibility_multiplier": compatibility_multiplier,
             "velocity_evaluator": self.make_projected_velocity_evaluator(velocity_dofs),
         }
-        result.update(self.compute_errors(result))
         return result
 
-    def compute_errors(self, solution: dict) -> dict:
-        velocity_dofs = np.asarray(solution["velocity_dofs"], dtype=float)
-        pressure_cell = np.asarray(solution["pressure_cell"], dtype=float)
-        velocity_error_sq = 0.0
-        pressure_error_sq = 0.0
-        velocity_exact_sq = 0.0
-        pressure_exact_sq = 0.0
-
-        for icell, cell in enumerate(self.mesh_data.cells):
-            vertices = self.mesh_data.nodes[cell]
-            center = self.mesh_data.centroids[icell]
-            hK = self.mesh_data.diameters[icell]
-            local = self.local_data[icell]
-            local_values = local.signs * velocity_dofs[local.global_velocity_dofs]
-            coeff = local.Pi_star @ local_values
-
-            def error_integrand(points):
-                basis = projected_basis(points, center, hK, self.K)
-                uh = np.einsum("qaf,f->qa", basis, coeff)
-                ue = exact_velocity_np(points, self.cfg)
-                pe = exact_pressure_np(points, self.cfg)
-                du = uh - ue
-                dp = pressure_cell[icell] - pe
-                return np.column_stack(
-                    [
-                        np.sum(du * du, axis=1),
-                        dp * dp,
-                        np.sum(ue * ue, axis=1),
-                        pe * pe,
-                    ]
-                )
-
-            local_errors = integrate_polygon_gauss(
-                error_integrand,
-                vertices,
-                center,
-                self.cfg.error_quad_order,
-            )
-            velocity_error_sq += float(local_errors[0])
-            pressure_error_sq += float(local_errors[1])
-            velocity_exact_sq += float(local_errors[2])
-            pressure_exact_sq += float(local_errors[3])
-
-        velocity_l2 = np.sqrt(max(velocity_error_sq, 0.0))
-        pressure_l2 = np.sqrt(max(pressure_error_sq, 0.0))
-        return {
-            "velocity_l2": velocity_l2,
-            "pressure_l2": pressure_l2,
-            "velocity_relative": velocity_l2 / np.sqrt(max(velocity_exact_sq, 1e-300)),
-            "pressure_relative": pressure_l2 / np.sqrt(max(pressure_exact_sq, 1e-300)),
-        }
 
 
 def conservative_nodal_bound_correction(
@@ -1755,29 +1687,21 @@ def save_concentration_archive(
     saved_times: list,
     concentration_history: list,
 ) -> str:
-    """Save VEM nodal predictions and exact-solution errors."""
+    """Save only the numerical VEM nodal concentration history."""
     if not concentration_history:
         raise ValueError("No concentration data are available for saving.")
     os.makedirs(cfg.output_dir, exist_ok=True)
     output_path = os.path.join(cfg.output_dir, cfg.concentration_filename)
     concentration = np.stack(concentration_history, axis=0).astype(np.float64)
-    X, Y = np.meshgrid(x, y, indexing="ij")
-    points = np.stack([X.ravel(), Y.ravel()], axis=1)
-    exact = np.stack(
-        [exact_concentration_np(points, t, cfg).reshape(cfg.N, cfg.N) for t in saved_times],
-        axis=0,
-    )
     np.savez_compressed(
         output_path,
-        archive_version=np.asarray(4, dtype=np.int64),
-        benchmark_id=np.asarray("manufactured_mvem_case_c"),
+        archive_version=np.asarray(5, dtype=np.int64),
+        benchmark_id=np.asarray("manufactured_mvem_case_c_concentration_only"),
         method=np.asarray("mVEM+DCM+VEM"),
-        quantity=np.asarray("VEM nodal concentration prediction and exact error"),
-        array_layout=np.asarray("field[time_index, x_index, y_index]"),
+        quantity=np.asarray("VEM nodal numerical concentration"),
+        array_layout=np.asarray("concentration[time_index, x_index, y_index]"),
         coordinate_indexing=np.asarray("ij"),
         concentration=concentration,
-        exact_concentration=exact,
-        absolute_error=np.abs(concentration - exact),
         times=np.asarray(saved_times, dtype=np.float64),
         steps=np.asarray(saved_steps, dtype=np.int64),
         x=np.asarray(x, dtype=np.float64),
@@ -1859,6 +1783,8 @@ def save_snapshot(
     Y,
     x,
 ):
+    """Save and optionally display only the numerical concentration field."""
+    del p_grid, u_grid, v_grid  # Darcy fields are internal inputs to concentration transport.
     global _ACTIVE_SNAPSHOT_FIGURE
     if _ACTIVE_SNAPSHOT_FIGURE is not None:
         try:
@@ -1866,45 +1792,27 @@ def save_snapshot(
         finally:
             _ACTIVE_SNAPSHOT_FIGURE = None
 
-    points = np.stack([X.ravel(), Y.ravel()], axis=1)
-    p_exact = exact_pressure_np(points, cfg).reshape(cfg.N, cfg.N)
-    u_exact = exact_velocity_np(points, cfg).reshape(cfg.N, cfg.N, 2)
-    c_exact = exact_concentration_np(points, current_time, cfg).reshape(cfg.N, cfg.N)
-    p_error = np.abs(p_grid - p_exact)
-    velocity_error = np.sqrt((u_grid - u_exact[..., 0]) ** 2 + (v_grid - u_exact[..., 1]) ** 2)
-    c_error = np.abs(c_grid - c_exact)
-
     mid_j = cfg.N // 2
-    fig, axes, restore_interactive = _begin_populated_figure(2, 4, figsize=(22, 10))
-    fields = [
-        (p_grid, f"Pressure p_h, t={current_time:.3f}", "coolwarm"),
-        (p_exact, "Exact pressure p", "coolwarm"),
-        (p_error, "Pointwise |p_h-p|", "magma"),
-        (velocity_error, "Pointwise |Pi_K u_h-u|", "magma"),
-        (c_grid, f"Concentration c_h, t={current_time:.3f}", "viridis"),
-        (c_exact, "Exact concentration c", "viridis"),
-        (c_error, "Pointwise |c_h-c|", "magma"),
-    ]
-    for ax, (field, title, cmap) in zip(axes.ravel()[:7], fields):
-        im = ax.pcolormesh(X, Y, field, shading="auto", cmap=cmap)
-        fig.colorbar(im, ax=ax)
-        ax.set_title(title)
-        ax.set_aspect("equal")
+    fig, axes, restore_interactive = _begin_populated_figure(1, 2, figsize=(12, 5))
 
-    axes[1, 3].plot(x, c_grid[:, mid_j], label="Numerical")
-    axes[1, 3].plot(x, c_exact[:, mid_j], "--", label="Exact")
-    axes[1, 3].set_title("Concentration centerline y=L/2")
-    axes[1, 3].legend()
-    axes[1, 3].grid(True, alpha=0.3)
+    im = axes[0].pcolormesh(X, Y, c_grid, shading="auto", cmap="viridis")
+    fig.colorbar(im, ax=axes[0])
+    axes[0].set_title(f"Numerical concentration c_h, t={current_time:.3f}")
+    axes[0].set_xlabel("x")
+    axes[0].set_ylabel("y")
+    axes[0].set_aspect("equal")
 
-    for ax in axes.ravel():
-        ax.set_xlabel("x")
-        ax.set_ylabel("y")
+    axes[1].plot(x, c_grid[:, mid_j], label="Numerical concentration")
+    axes[1].set_title("Concentration centerline y=L/2")
+    axes[1].set_xlabel("x")
+    axes[1].set_ylabel("c_h")
+    axes[1].grid(True, alpha=0.3)
+    axes[1].legend()
     fig.tight_layout()
 
     snapshot_dir = os.path.join(cfg.output_dir, "snapshots")
     os.makedirs(snapshot_dir, exist_ok=True)
-    snapshot_path = os.path.join(snapshot_dir, f"snapshot_{int(step):06d}.png")
+    snapshot_path = os.path.join(snapshot_dir, f"concentration_{int(step):06d}.png")
     fig.savefig(snapshot_path, dpi=180, bbox_inches="tight")
     _finish_populated_figure(
         fig,
@@ -1918,101 +1826,7 @@ def save_snapshot(
 
 
 # ============================================================
-# 9. Error and convergence postprocessing
-# ============================================================
-def concentration_error_metrics(
-    solver: VEMCharacteristicDiffusionSolver,
-    c_dof: np.ndarray,
-    exact_dof: np.ndarray,
-) -> dict:
-    error = np.asarray(c_dof, dtype=float).reshape(-1) - np.asarray(exact_dof, dtype=float).reshape(-1)
-    exact = np.asarray(exact_dof, dtype=float).reshape(-1)
-    error_sq = float(error @ (solver.M @ error))
-    exact_sq = float(exact @ (solver.M @ exact))
-    return {
-        "concentration_l2_discrete": np.sqrt(max(error_sq, 0.0)),
-        "concentration_relative_discrete": np.sqrt(max(error_sq, 0.0)) / np.sqrt(max(exact_sq, 1e-300)),
-        "concentration_linf_nodal": float(np.max(np.abs(error))),
-    }
-
-
-def run_mvem_convergence_study(cfg: Config):
-    rows = []
-    print("\n[mVEM convergence check]")
-    print(
-        f"{'nodes':>7s} {'h':>11s} {'||u-Pi_K u_h||':>18s} {'rate_u':>9s} "
-        f"{'||p-p_h||':>14s} {'rate_p':>9s}"
-    )
-    print("-" * 82)
-    previous = None
-    for nodes in cfg.convergence_nodes:
-        local_cfg = copy.copy(cfg)
-        local_cfg.N = int(nodes)
-        solver = DarcyNeumannVEMSolver(local_cfg)
-        result = solver.solve()
-        h = local_cfg.L / (local_cfg.N - 1)
-        row = {
-            "N": local_cfg.N,
-            "h": h,
-            "velocity_l2": result["velocity_l2"],
-            "pressure_l2": result["pressure_l2"],
-        }
-        if previous is None:
-            row["rate_u"] = np.nan
-            row["rate_p"] = np.nan
-        else:
-            denom = np.log(previous["h"] / h)
-            row["rate_u"] = np.log(previous["velocity_l2"] / row["velocity_l2"]) / denom
-            row["rate_p"] = np.log(previous["pressure_l2"] / row["pressure_l2"]) / denom
-        rows.append(row)
-        ru = "--" if np.isnan(row["rate_u"]) else f"{row['rate_u']:.3f}"
-        rp = "--" if np.isnan(row["rate_p"]) else f"{row['rate_p']:.3f}"
-        print(
-            f"{row['N']:7d} {h:11.4e} {row['velocity_l2']:18.6e} {ru:>9s} "
-            f"{row['pressure_l2']:14.6e} {rp:>9s}"
-        )
-        previous = row
-
-    os.makedirs(cfg.output_dir, exist_ok=True)
-    csv_path = os.path.join(cfg.output_dir, "mvem_convergence.csv")
-    data = np.array(
-        [[r["N"], r["h"], r["velocity_l2"], r["rate_u"], r["pressure_l2"], r["rate_p"]] for r in rows],
-        dtype=float,
-    )
-    np.savetxt(
-        csv_path,
-        data,
-        delimiter=",",
-        header="N,h,velocity_l2,rate_u,pressure_l2,rate_p",
-        comments="",
-    )
-
-    h = np.array([r["h"] for r in rows])
-    eu = np.array([r["velocity_l2"] for r in rows])
-    ep = np.array([r["pressure_l2"] for r in rows])
-    fig, ax, restore_interactive = _begin_populated_figure(figsize=(7.2, 5.2))
-    ax.loglog(h, eu, "o-", label=r"$\|u-\Pi_Ku_h\|_0$")
-    ax.loglog(h, ep, "s-", label=r"$\|p-p_h\|_0$")
-    ax.loglog(h, eu[-1] * (h / h[-1]) ** 2, "--", label=r"$O(h^2)$")
-    ax.loglog(h, ep[-1] * (h / h[-1]), ":", label=r"$O(h)$")
-    ax.set_xlabel("h")
-    ax.set_ylabel("L2 error")
-    ax.set_title("Corrected k=1 mVEM convergence")
-    ax.grid(True, which="both", alpha=0.3)
-    ax.legend()
-    fig.tight_layout()
-    plot_path = os.path.join(cfg.output_dir, "mvem_convergence.png")
-    fig.savefig(plot_path, dpi=180, bbox_inches="tight")
-    _finish_populated_figure(
-        fig,
-        restore_interactive=restore_interactive,
-        show=False,
-    )
-    return rows, os.path.abspath(csv_path), os.path.abspath(plot_path)
-
-
-# ============================================================
-# 10. Main program
+# 9. Main program
 # ============================================================
 def main(cfg: Config):
     set_seed(cfg.seed)
@@ -2027,10 +1841,6 @@ def main(cfg: Config):
         raise ValueError("data_save_every must be at least one.")
     plt.ion() if cfg.make_interactive_plots else plt.ioff()
     os.makedirs(cfg.output_dir, exist_ok=True)
-
-    convergence_info = None
-    if cfg.run_mvem_convergence:
-        convergence_info = run_mvem_convergence_study(cfg)
 
     print("\n[Stage 1] Building p=1 VEM concentration space...")
     mesh_c = make_polygon_mesh_from_box(
@@ -2096,11 +1906,6 @@ def main(cfg: Config):
 
     print("\n[Stage 5] Time stepping: mVEM + single-Euler DCM + VEM...")
     main_bar = tqdm(range(1, local_num_steps + 1), desc="Time stepping", ncols=125)
-    concentration_errors = concentration_error_metrics(
-        vem_c_solver,
-        C_prev_dof,
-        exact_concentration_np(c_dof_pts, 0.0, cfg),
-    )
     for step in main_bar:
         current_time = step * cfg.dt
         vem_c_solver.reset_step_diagnostics()
@@ -2128,7 +1933,6 @@ def main(cfg: Config):
             dirichlet_values=exact_dof,
         ).reshape(-1)
         C_prev_grid = grid_values_from_points(c_dof_pts, C_prev_dof, cfg.N, cfg.L)
-        concentration_errors = concentration_error_metrics(vem_c_solver, C_prev_dof, exact_dof)
 
         C_new_torch = torch.tensor(
             C_prev_dof.reshape(-1, 1), dtype=torch.float32, device=local_device
@@ -2148,15 +1952,13 @@ def main(cfg: Config):
                 t=f"{current_time:.3f}",
                 adv=f"{loss_adv_value:.2e}",
                 sync=f"{loss_sync_value:.2e}",
-                cL2=f"{concentration_errors['concentration_l2_discrete']:.2e}",
-                cInf=f"{concentration_errors['concentration_linf_nodal']:.2e}",
                 mass=f"{mass_c:.3e}",
             )
 
         if step % cfg.vis_every == 0 or step == local_num_steps:
             save_snapshot(cfg, step, current_time, p_grid, u_grid, v_grid, C_prev_grid, X, Y, x)
 
-    print("\n[Stage 6] Saving manufactured concentration and error data...")
+    print("\n[Stage 6] Saving numerical concentration data...")
     concentration_path = save_concentration_archive(
         cfg, x, y, saved_steps, saved_times, concentration_history
     )
@@ -2166,17 +1968,9 @@ def main(cfg: Config):
     print("Benchmark                                   : manufactured anisotropic case C")
     print(f"Permeability tensor K                       :\n{cfg.permeability}")
     print(f"Characteristic scheme                      : {cfg.characteristic_scheme}")
-    print(f"Darcy velocity L2 error                    : {darcy['velocity_l2']:.6e}")
-    print(f"Darcy pressure L2 error                    : {darcy['pressure_l2']:.6e}")
-    print(f"Final concentration discrete L2 error      : {concentration_errors['concentration_l2_discrete']:.6e}")
-    print(f"Final concentration nodal Linf error       : {concentration_errors['concentration_linf_nodal']:.6e}")
     print(f"Porosity-weighted concentration mass       : {mass_c:.6e}")
     print(f"Darcy discrete mass residual               : {darcy['mass_residual_norm']:.6e}")
     print(f"Concentration archive                      : {concentration_path}")
-    if convergence_info is not None:
-        _, convergence_csv, convergence_plot = convergence_info
-        print(f"mVEM convergence CSV                       : {convergence_csv}")
-        print(f"mVEM convergence plot                      : {convergence_plot}")
     print("=" * 76)
 
     save_snapshot(
