@@ -93,19 +93,19 @@ class Config:
 
     # MS-PINN Darcy parameters.  Each branch receives k_q*x/L, branch features
     # are concatenated, and one shared head predicts (p, u_1, u_2).
-    mspinn_scales: Tuple[float, ...] = (1.0, 2.0, 8.0, 16.0, 32.0, 100.0)
+    mspinn_scales: Tuple[float, ...] = (1.0, 5.0, 10.0, 50.0, 100.0, 200.0)
     mspinn_branch_width: int = 32
     mspinn_branch_depth: int = 3
     mspinn_feature_dim: int = 24
     mspinn_head_width: int = 96
     mspinn_head_depth: int = 3
-    mspinn_collocation_points: int = 4096
-    mspinn_batch_size: int = 2048
+    mspinn_collocation_points: int = 20000
+    mspinn_batch_size: int = 5000
     mspinn_boundary_points_per_side: int = 192
     mspinn_well_quad_points_per_edge: int = 24
     mspinn_well_radius_cells: float = 2.0
-    mspinn_epochs_initial: int = 50000
-    mspinn_epochs_update: int = 10000
+    mspinn_epochs_initial: int = 60000
+    mspinn_epochs_update: int = 30000
     mspinn_learning_rate: float = 1.0e-3
     mspinn_lr_decay_steps: int = 1000
     mspinn_lr_decay_gamma: float = 0.5

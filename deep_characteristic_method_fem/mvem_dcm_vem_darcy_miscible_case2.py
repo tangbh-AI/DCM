@@ -2745,17 +2745,17 @@ def parse_dcm_arguments() -> argparse.Namespace:
             "deep characteristic pure-advection transport, and k=1 VEM correction."
         )
     )
-    parser.add_argument("--cells", type=int, default=64)
+    parser.add_argument("--cells", type=int, default=128)
     parser.add_argument("--steps", type=int, default=200)
     parser.add_argument("--final-time", type=float, default=1)
     parser.add_argument("--output-dir", type=Path, default=Path("dcm_output"))
     parser.add_argument("--plot-interval", type=int, default=5)
     parser.add_argument("--width", type=int, default=64)
     parser.add_argument("--layers", type=int, default=4)
-    parser.add_argument("--init-epochs", type=int, default=30000)
-    parser.add_argument("--transport-epochs", type=int, default=10000)
+    parser.add_argument("--init-epochs", type=int, default=50000)
+    parser.add_argument("--transport-epochs", type=int, default=12000)
     parser.add_argument("--sync-epochs", type=int, default=350)
-    parser.add_argument("--learning-rate", type=float, default=1e-3)
+    parser.add_argument("--learning-rate", type=float, default=5e-4)
     parser.add_argument(
         "--integrator", choices=("euler", "midpoint", "rk4"), default="rk4"
     )
