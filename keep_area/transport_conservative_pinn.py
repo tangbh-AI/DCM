@@ -1,5 +1,3 @@
-#!/usr/bin/env python3
-# -*- coding: utf-8 -*-
 """
 Conservative PINN verification for the 2-D pure transport equation
 
@@ -703,8 +701,8 @@ PRESETS = {
     # Stronger than the original 3000 / 2048 / 512 / 1024 setup.
     # Intended for CUDA or a longer local CPU run.
     "high": {
-        "epochs": 5000,
-        "n_f": 4096,
+        "epochs": 10000,
+        "n_f": 10000,
         "n_ic": 1024,
         "n_lag": 2048,
         "width": 96,
@@ -713,7 +711,7 @@ PRESETS = {
         "n_pde_eval": 10000,
         "n_flow_eval": 10000,
         "plot_n": 201,
-        "area_nodes": 33,
+        "area_nodes": 50,
     },
 }
 
