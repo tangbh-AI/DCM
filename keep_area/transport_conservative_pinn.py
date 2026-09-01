@@ -7,7 +7,7 @@ Conservative PINN verification for the 2-D pure transport equation
 
 The velocity is divergence-free and tangent to the unit-circle boundary.
 The exact flow map is a rigid rotation, so det(d Phi / d X) = 1 exactly.
-1234
+
 Models
 ------
 vanilla
