@@ -1,0 +1,4 @@
+# Versions actually used with Python 3.12.13 in this validation.
+numpy==2.3.5
+scipy==1.17.0
+matplotlib==3.10.8

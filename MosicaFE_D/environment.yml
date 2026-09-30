@@ -1,0 +1,13 @@
+name: AI4Sci
+channels:
+  - defaults
+dependencies:
+  - python>=3.10
+  - numpy>=1.24
+  - scipy>=1.10
+  - matplotlib>=3.7
+  - pip
+  - pip:
+      - torch>=2.1
+      - pytest>=7
+      - -e .

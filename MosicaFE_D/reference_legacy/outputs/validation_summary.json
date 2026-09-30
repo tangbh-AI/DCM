@@ -1,0 +1,58 @@
+{
+  "environment": {
+    "python": "3.12.13",
+    "numpy": "2.3.5",
+    "scipy": "1.17.0",
+    "matplotlib": "3.10.8"
+  },
+  "study": {
+    "mesh": "reference_T4",
+    "levels": [
+      4,
+      8,
+      16,
+      32
+    ],
+    "final_time": 1.0,
+    "dt_factor": 0.25,
+    "config": {
+      "stabilization_scale": 1.0,
+      "scalar_stabilization": 1.0,
+      "quadrature_order": 5,
+      "boundary_quadrature_order": 8,
+      "error_quadrature_order": 7,
+      "midpoint_backtracking": false,
+      "characteristic_reconstruction": "continuous"
+    }
+  },
+  "last_rates": {
+    "order_velocity": 1.9820113435777231,
+    "order_pressure": 0.9984375169628318,
+    "order_concentration_l2": 2.0058968369590553,
+    "order_concentration_h1": 1.048872808750321
+  },
+  "max_mass_residual_l2": 1.0751991237070397e-14,
+  "automated_tests_passed": 8,
+  "acceptance_passed": true,
+  "timing_definition": "elapsed_seconds in CSV measures time stepping plus final errors, excluding object construction and initial matrix assembly",
+  "source_integrity": [
+    {
+      "file": "vem_t/problem.py",
+      "unchanged": true,
+      "uploaded_sha256": "701158a4fc1595e82864a1b2f24778758d760895e5ff5f6d956f824488ccba51",
+      "delivered_sha256": "701158a4fc1595e82864a1b2f24778758d760895e5ff5f6d956f824488ccba51"
+    },
+    {
+      "file": "vem_t/solver.py",
+      "unchanged": true,
+      "uploaded_sha256": "5141a54668f7c5224441943df18c74e617a7f5c601b47b819631d6353c9f8aea",
+      "delivered_sha256": "5141a54668f7c5224441943df18c74e617a7f5c601b47b819631d6353c9f8aea"
+    },
+    {
+      "file": "vem_t/convergence.py",
+      "unchanged": true,
+      "uploaded_sha256": "5b9c75bc430c8ea1f12fe29049c48e97c559b8e241e0c287ed7da58d9fef63c4",
+      "delivered_sha256": "5b9c75bc430c8ea1f12fe29049c48e97c559b8e241e0c287ed7da58d9fef63c4"
+    }
+  ]
+}

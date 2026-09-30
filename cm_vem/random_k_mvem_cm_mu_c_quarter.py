@@ -1100,19 +1100,19 @@ def run_experiment(n: int = 64,
 if __name__ == "__main__":
     # Run the point‑source experiment with Perlin-like permeability field
     run_experiment(
-        n=200,          # grid resolution
+        n=256,          # grid resolution
         T_end=5,      # simulation end time
-        every_vis=10,   # save concentration plots every 10 steps
+        every_vis=50,   # save concentration plots every 10 steps
         output_dir="random_k_point_source_results",
         d_m=1e-4,
-        dt=0.01,
+        dt=0.001,
         phi=1,
         mu_resident=0.6,
         mu_injected=1.2,
         viscosity_update_every=10,
         # Perlin-like noise parameters
-        perm_noise_grid_res=160,
-        perm_noise_octaves=50,
+        perm_noise_grid_res=150,
+        perm_noise_octaves=60,
         perm_noise_base_sigma=50.0,
         perm_noise_seed=42,
     )

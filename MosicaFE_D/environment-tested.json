@@ -1,0 +1,14 @@
+{
+  "python": "3.12.0 | packaged by Anaconda, Inc. | (main, Oct  2 2023, 17:20:38) [MSC v.1916 64 bit (AMD64)]",
+  "executable": "D:\\anaconda\\envs\\AI4Sci\\python.exe",
+  "platform": "Windows-11-10.0.26200-SP0",
+  "numpy": "2.0.1",
+  "scipy": "1.16.0",
+  "matplotlib": "3.10.6",
+  "torch": "2.4.0",
+  "pytest": "9.1.1",
+  "MosicaFE_D": "0.2.1",
+  "cuda_available": true,
+  "cuda_runtime": "12.1",
+  "gpu": "NVIDIA GeForce RTX 4060 Laptop GPU"
+}
