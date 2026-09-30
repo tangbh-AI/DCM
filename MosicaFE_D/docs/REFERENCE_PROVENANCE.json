@@ -1,0 +1,22 @@
+{
+  "reference_directory": "D:\\code\\vem_tang_hexagon_T3",
+  "adopted": "Six affine modes, rotational vector moment, Frobenius stabilization; global edge coordinates and physical pressure sign adapted to MosicaFE_D",
+  "files": {
+    "vem_t/solver.py": {
+      "sha256": "5141a54668f7c5224441943df18c74e617a7f5c601b47b819631d6353c9f8aea",
+      "bytes": 16491
+    },
+    "vem_t/problem.py": {
+      "sha256": "701158a4fc1595e82864a1b2f24778758d760895e5ff5f6d956f824488ccba51",
+      "bytes": 2246
+    },
+    "VALIDATION.md": {
+      "sha256": "d9c1609705e642efc205465992114176c6876282172b32fc3ab062647cb521c5",
+      "bytes": 2288
+    },
+    "outputs/hexagon.csv": {
+      "sha256": "dcfd8109a2f97ad077a680f3d511a6be0da4711a0dba803e5aab48ceb74518be",
+      "bytes": 1158
+    }
+  }
+}
